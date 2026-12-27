@@ -358,24 +358,28 @@ const SKIRMISH_SWATCH_RGB: [[u8; 3]; 8] = [
 
 /// Resolve a selectable lobby colour priority to its owner-draw swatch.
 ///
-/// YR's eight read the fixed table whatever `rules` hold. gamemd has no
-/// swatch for VERA's extra colours, so theirs is the colour gamemd prints
-/// their House's text in: the scheme's own H,S,V (`house_text_rgb`). Anything
-/// else has no player swatch.
+/// When `rules` has loaded `[Colors]`, read the scheme's own H,S,V
+/// (`house_text_rgb`) for every lobby priority so modded `[Colors]` tables
+/// (such as Reunion 2023) display the exact in-game house colour rather than
+/// hardcoded retail YR swatches. Fall back to `SKIRMISH_SWATCH_RGB` only when
+/// `rules` is unavailable.
 fn lobby_swatch_rgb(rules: Option<&RuleSet>, index: usize) -> Option<[u8; 3]> {
-    SKIRMISH_SWATCH_RGB.get(index).copied().or_else(|| {
-        let rules = rules?;
-        let priority = i32::try_from(index).ok()?;
+    if let Some(rules) = rules
+        && !rules.color_schemes.is_empty()
+        && let Ok(priority) = i32::try_from(index)
+    {
         let colors = rules.skirmish_colors();
-        colors.is_lobby_priority(priority).then(|| {
-            crate::rules::house_colors::house_text_rgb(
-                &rules.color_schemes,
-                crate::rules::house_colors::HouseColorIndex(
-                    colors.entry_for_priority(priority) as u8
-                ),
-            )
-        })
-    })
+        if colors.is_lobby_priority(priority) {
+            let entry = colors.entry_for_priority(priority);
+            if entry < rules.color_schemes.len() {
+                return Some(crate::rules::house_colors::house_text_rgb(
+                    &rules.color_schemes,
+                    crate::rules::house_colors::HouseColorIndex(entry as u8),
+                ));
+            }
+        }
+    }
+    SKIRMISH_SWATCH_RGB.get(index).copied()
 }
 
 pub fn house_color_tint(rules: Option<&RuleSet>, index: usize) -> [f32; 3] {

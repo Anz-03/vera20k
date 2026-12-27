@@ -134,27 +134,35 @@ fn rgba_mip_sample(uv: vec2f, source_rect: vec4f, span: f32) -> vec4f {
 }
 
 // An SHP HD twin texel `twin` (premultiplied by its coverage) at a pixel
-// whose 1x index is `index`, in `source_palette`'s row, as `indexed_color`
-// returns a 1x pixel: encoded colour. The twin holds the HD art as it
-// differs from the pack's reference palette at each texel's 1x index
-// (`hd_art::compose_shp_twin`): for house colours (16..31) the ratio of its
-// brightest channel to the reference's, over 2.5; otherwise the difference,
-// halved around 128/255. So the row's own colours (theater, house) come
-// through, and a texel with no HD art is the 1x colour exactly. A pixel less
-// than half covered is a hole.
+// whose raw 1x index is `index`, in `source_palette`'s row, as `indexed_color`
+// returns a 1x pixel: encoded colour. Inside the 1x silhouette (`index != 0`),
+// the twin holds the HD art relative to the reference palette so house/theater
+// colours remain exact; outside (`index == 0`), the twin holds direct RGB so
+// HD art is never clipped to the legacy 1x silhouette. Soft edges keep their
+// premultiplied coverage so silhouettes anti-alias smoothly.
 fn shp_hd_color(twin: vec4f, index: u32, source_palette: u32) -> vec4f {
-    if twin.a < 0.5 || index == 0u {
+    if twin.a < 0.03 {
         return vec4f(0.0);
     }
-    let own = indexed_color(index, source_palette);
     let stored = twin.rgb / twin.a;
+    if index == 0u {
+        // Ignore faint stray fringe outside the legacy 1x silhouette so
+        // anti-aliased remastered sprites never draw a dark halo ring.
+        if twin.a < 0.35 {
+            return vec4f(0.0);
+        }
+        return vec4f(clamp(stored, vec3f(0.0), vec3f(1.0)), twin.a);
+    }
+    let own = indexed_color(index, source_palette);
     var rgb: vec3f;
     if index >= 16u && index < 32u {
         rgb = own.rgb * (stored.r * 2.5);
     } else {
-        rgb = own.rgb + (stored - 128.0 / 255.0) * 2.0;
+        // Direct 4K RGB passthrough (matches compose_shp_twin_scaled) so
+        // dark legacy 1x shadow indices cannot clamp remastered details.
+        rgb = stored;
     }
-    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), own.a);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), own.a * twin.a);
 }
 
 // The level of an HD page of `size` texels to sample for UV derivatives
@@ -183,7 +191,7 @@ fn hd_source_color(premultiplied: vec4f, house: vec4f, index: u32, source_palett
         }
         return vec4f(min(premultiplied.rgb / premultiplied.a, vec3f(1.0)), premultiplied.a);
     }
-    if premultiplied.a < 0.5 || index == 0u {
+    if premultiplied.a < 0.03 {
         return vec4f(0.0);
     }
     var colour = premultiplied.rgb;
@@ -192,7 +200,7 @@ fn hd_source_color(premultiplied: vec4f, house: vec4f, index: u32, source_palett
         let ramp = textureLoad(source_ramps, picture_ramp_texel(source_palette, step), 0).rgb;
         colour = colour + srgb_encode(ramp) * house.g;
     }
-    return vec4f(min(colour / premultiplied.a, vec3f(1.0)), 1.0);
+    return vec4f(min(colour / premultiplied.a, vec3f(1.0)), premultiplied.a);
 }
 
 // The index-plane texel `uv` addresses.
@@ -208,12 +216,17 @@ fn indexed_color(index: u32, source_palette: u32) -> vec4f {
     return vec4f(color.rgb, select(color.a, 0.0, index == 0u));
 }
 
-// The index the pixel under `uv` is lit by. A twin's own picture also covers
-// places the 1x one leaves clear: they are lit as any body pixel, where the
-// clear index 0 would leave them black.
+// The index the pixel under `uv` is lit by. HD pages may cover pixels the
+// 1x source leaves clear (`index == 0`): light them as body pixels instead of
+// dropping them.
 fn lit_index(uv: vec2f) -> u32 {
     let index = textureLoad(source_indices, source_texel(uv), 0).r;
-    return select(index, max(index, 1u), source_cover());
+    return select(index, max(index, 1u), source_cover() || source_hd());
+}
+
+fn lit_index_for(uv: vec2f, source_palette: u32) -> u32 {
+    let index = textureLoad(source_indices, source_texel(uv), 0).r;
+    return select(index, max(index, 1u), source_cover() || source_hd() || source_shp_hd_for(source_palette));
 }
 
 // The encoded colour of the source texel at `texel` (of the index plane),
@@ -642,7 +655,8 @@ fn indexed_mip_lit(
 fn loaded_source_color(texel: vec2i, twin_texel: vec2i, index: u32, source_palette: u32) -> vec4f {
     if source_palette != 0u && !picture_house(source_palette) {
         if source_shp_hd_for(source_palette) {
-            return shp_hd_color(textureLoad(source_house, twin_texel, 0), index, source_palette);
+            let raw_index = textureLoad(source_indices, texel, 0).r;
+            return shp_hd_color(textureLoad(source_house, twin_texel, 0), raw_index, source_palette);
         }
         return indexed_color(index, source_palette);
     }
@@ -682,10 +696,11 @@ fn sampled_source_lit_rect(
     let uv_dy = dpdy(uv);
     if source_palette != 0u && !picture_house(source_palette) {
         if source_shp_hd_for(source_palette) {
+            let raw_index = textureLoad(source_indices, source_texel(uv), 0).r;
             let lod = twin_lod(textureDimensions(source_house), uv_dx, uv_dy);
             return plain_filtered_source(shp_hd_color(
                 textureSampleLevel(source_house, s_sprite, uv, lod),
-                index,
+                raw_index,
                 source_palette,
             ));
         }

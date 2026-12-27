@@ -442,10 +442,39 @@ pub fn pack_chrome_atlas(
     if pieces.is_empty() {
         return None;
     }
-    let sizes: Vec<_> = pieces
+    // Check pack/shell/<stem>.png for 2x HD remastered main menu, skirmish
+    // lobby, and country loading screens while keeping logical pixel_size 1x!
+    #[cfg(not(test))]
+    let shell_dir = crate::render::hd_art::pack_subdir("shell");
+    let resolved: Vec<(u32, u32, Option<Vec<u8>>)> = pieces
         .iter()
-        .map(|piece| (piece.width, piece.height))
+        .map(|piece| {
+            #[cfg(not(test))]
+            if let Some(dir) = &shell_dir
+                && (!piece.label.contains('#') || piece.label.ends_with("#0"))
+            {
+                let lower = piece.label.to_ascii_lowercase();
+                let base = lower.strip_suffix("#0").unwrap_or(&lower);
+                let stem = base
+                    .strip_suffix(".shp")
+                    .or_else(|| base.strip_suffix(".pcx"))
+                    .unwrap_or(base);
+                let path = dir.join(format!("{stem}.png"));
+                let (w4, h4) = (piece.width * 4, piece.height * 4);
+                if let Some(hd) = crate::render::hd_loader::read_picture(&path, [w4, h4]) {
+                    log::info!("HD shell art (4x): {} -> {}x{}", piece.label, w4, h4);
+                    return (w4, h4, Some(hd));
+                }
+                let (w2, h2) = (piece.width * 2, piece.height * 2);
+                if let Some(hd) = crate::render::hd_loader::read_picture(&path, [w2, h2]) {
+                    log::info!("HD shell art (2x): {} -> {}x{}", piece.label, w2, h2);
+                    return (w2, h2, Some(hd));
+                }
+            }
+            (piece.width, piece.height, None)
+        })
         .collect();
+    let sizes: Vec<_> = resolved.iter().map(|&(w, h, _)| (w, h)).collect();
     // Mod art replaces every piece; a page taller than the device allows
     // fails validation instead of drawing, and the callers already turn a
     // missing atlas into the startup message naming the art.
@@ -466,12 +495,13 @@ pub fn pack_chrome_atlas(
     } = layout;
 
     let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for (piece, &[px, py]) in pieces.iter().zip(&origins) {
-        let len = (piece.width * 4) as usize;
-        for row in 0..piece.height {
-            let src = (row * piece.width * 4) as usize;
+    for ((piece, (pw, ph, hd_rgba)), &[px, py]) in pieces.iter().zip(&resolved).zip(&origins) {
+        let src_buf = hd_rgba.as_deref().unwrap_or(&piece.rgba);
+        let len = (*pw * 4) as usize;
+        for row in 0..*ph {
+            let src = (row * *pw * 4) as usize;
             let dst = (((py + row) * width + px) * 4) as usize;
-            rgba[dst..dst + len].copy_from_slice(&piece.rgba[src..src + len]);
+            rgba[dst..dst + len].copy_from_slice(&src_buf[src..src + len]);
         }
     }
 
@@ -486,13 +516,11 @@ pub fn pack_chrome_atlas(
     let texture = batch.create_texture(gpu, &rgba, width, height);
     let entries = pieces
         .iter()
+        .zip(&resolved)
         .zip(origins)
-        .map(|(piece, [px, py])| ChromeAtlasEntry {
+        .map(|((piece, &(pw, ph, _)), [px, py])| ChromeAtlasEntry {
             uv_origin: [px as f32 / width as f32, py as f32 / height as f32],
-            uv_size: [
-                piece.width as f32 / width as f32,
-                piece.height as f32 / height as f32,
-            ],
+            uv_size: [pw as f32 / width as f32, ph as f32 / height as f32],
             pixel_size: [piece.width as f32, piece.height as f32],
         })
         .collect();

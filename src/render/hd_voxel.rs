@@ -52,7 +52,7 @@ pub const HEADINGS: usize = 32;
 const SCALE: u32 = 4;
 
 /// A picture's game pixels per side at most.
-pub(super) const MAX_SIDE: u32 = 256;
+pub(super) const MAX_SIDE: u32 = 512;
 
 /// An HD page's mip levels: 4x and 2x. The pictures draw only at zoom 1 or
 /// above (`hd_art::HD_MIN_ZOOM`), where a target pixel spans at most two
@@ -65,7 +65,7 @@ const PAGE_LEVELS: u32 = 2;
 /// tablet, whose memory the whole app shares
 /// (`picture_stream::DEFAULT_BUDGET_MB`).
 #[cfg(not(any(target_os = "android", target_os = "horizon")))]
-const PAGE_BUDGET: u64 = 512 << 20;
+const PAGE_BUDGET: u64 = 1024 << 20;
 #[cfg(target_os = "android")]
 const PAGE_BUDGET: u64 = 256 << 20;
 #[cfg(target_os = "horizon")]
@@ -569,7 +569,9 @@ impl HdVoxels {
             else {
                 continue;
             };
-            if super::hd_art::read_at_once() {
+            // Decode the first 12 vehicle/unit models synchronously on match start
+            // so starting MCVs and tanks appear in 4K on Frame 1 with zero 1x->HD flash.
+            if super::hd_art::read_at_once() || self.models.len() < 12 {
                 finished.push(Answer::Looked(look(&self.dir, parts, &files)));
                 continue;
             }

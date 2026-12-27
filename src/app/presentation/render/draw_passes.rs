@@ -891,6 +891,11 @@ pub(super) fn dispatch_draw_passes<S>(
             // Tactical6D9427 admits this BuildingClass::Array sweep only
             // after Ground2, before Air3/Top4 and the late Extras sweep.
             // The backing and glyphs share the label camera at every zoom.
+            let status_text_cam = if renderer.batch_renderer.camera_uniform().zoom > 1.0 {
+                renderer.batch_renderer.pixel_camera_bind_group()
+            } else {
+                renderer.batch_renderer.surface_camera_bind_group()
+            };
             super::object_extras::draw_building_status_text(
                 encoder,
                 view,
@@ -903,6 +908,7 @@ pub(super) fn dispatch_draw_passes<S>(
                 Some(renderer.bit_font.atlas()),
                 &data.building_status_text.runs,
                 renderer.batch_renderer.surface_camera_bind_group(),
+                status_text_cam,
             );
         }
     }

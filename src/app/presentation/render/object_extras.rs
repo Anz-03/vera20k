@@ -1340,6 +1340,7 @@ pub(super) fn draw_building_status_text(
     font: Option<&BatchTexture>,
     runs: &[StatusTextRun],
     camera: &wgpu::BindGroup,
+    text_camera: &wgpu::BindGroup,
 ) {
     let (Some(overlay), Some(buffer)) = (overlay, buffer) else {
         return;
@@ -1350,7 +1351,7 @@ pub(super) fn draw_building_status_text(
     let mut pass = begin_main_load_pass(encoder, color, depth);
     pass.set_scissor_rect(clip[0], clip[1], clip[2], clip[3]);
     for run in runs {
-        draw_status_text_material(
+        draw_status_text_material_split(
             &mut pass,
             batch,
             overlay.white_texture(),
@@ -1359,6 +1360,7 @@ pub(super) fn draw_building_status_text(
             run.rectangles.clone(),
             run.text.clone(),
             camera,
+            text_camera,
         );
     }
     drop(pass);
@@ -1377,6 +1379,20 @@ fn draw_status_text_material<'a>(
     text: std::ops::Range<u32>,
     camera: &'a wgpu::BindGroup,
 ) {
+    draw_status_text_material_split(pass, batch, white, font, buffer, rectangles, text, camera, camera);
+}
+
+fn draw_status_text_material_split<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    batch: &'a BatchRenderer,
+    white: &'a BatchTexture,
+    font: Option<&'a BatchTexture>,
+    buffer: &'a wgpu::Buffer,
+    rectangles: std::ops::Range<u32>,
+    text: std::ops::Range<u32>,
+    camera: &'a wgpu::BindGroup,
+    text_camera: &'a wgpu::BindGroup,
+) {
     batch.draw_passthrough_range_bound(
         pass,
         white,
@@ -1390,7 +1406,7 @@ fn draw_status_text_material<'a>(
             pass,
             font,
             buffer,
-            camera,
+            text_camera,
             text.start,
             text.end - text.start,
         );

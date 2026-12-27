@@ -44,18 +44,20 @@ const MAX_IN_FLIGHT: usize = 512;
 const MAX_IN_FLIGHT: usize = 64;
 
 /// RGBA bytes of finished pictures put on the twin in one frame, so a burst
-/// of arrivals spreads over a few frames.
+/// of arrivals spreads over a few frames (fast on Apple Silicon unified memory).
 const UPLOAD_BYTES_PER_FRAME: usize = 16 << 20;
 
 /// Render-thread time a twin spends putting finished pictures up in one
 /// frame: past it the rest wait for the next frame, so the arrivals never
-/// stretch a frame (the readers already composed them, `twin_chain`).
-const UPLOAD_TIME_PER_FRAME: Duration = Duration::from_millis(3);
+/// stretch a frame (the readers already composed them, `twin_chain_scaled`).
+const UPLOAD_TIME_PER_FRAME: Duration = Duration::from_millis(2);
 
-/// Levels a twin has at most, 2x, 1x and down to an eighth: as far out as
-/// [`FAR_MIN_ZOOM`] reads. Fewer on a page that has fewer itself, as its
-/// pictures stand closer.
-const MAX_LEVELS: u32 = 5;
+/// Levels a twin has at most: 4x/2x, 1x and down to an eighth.
+const MAX_LEVELS: u32 = 6;
+
+/// Scales accepted for 4x overlay/object twins (prefer 4x, cleanly accept legacy 2x).
+const OBJECT_SCALES_4X: &[u32] = &[4, 2];
+const OBJECT_SCALES_2X: &[u32] = &[2];
 
 /// The camera zoom down to which a page with pictures of the pack's `objects`
 /// folder draws its twin, as far as the pack's ground shows
@@ -90,11 +92,76 @@ fn average_light(four: [[u8; 4]; 4], srgb: &SrgbTables) -> [u8; 4] {
     [colour(0), colour(1), colour(2), alpha as u8]
 }
 
-/// A picture's twin texels, premultiplied, level after level: `art` (2x), by
-/// its own alpha when `own`, else by the 1x picture's (`compose_rgba_twin`).
-/// Each level averages the one before, a missing row or column as clear: the
-/// 1x one plainly, the smaller ones as light ([`average_light`]).
-fn twin_chain(
+/// Bilinear 2x upscale of an encoded RGBA picture (used to place legacy 2x
+/// object art cleanly into a 4x overlay twin atlas).
+fn upscale_2x_rgba(src: &[u8], [w, h]: [u32; 2]) -> Vec<u8> {
+    let (w, h) = (w as usize, h as usize);
+    let (w2, h2) = (w * 2, h * 2);
+    let mut out = vec![0u8; w2 * h2 * 4];
+    if w == 0 || h == 0 || src.len() != w * h * 4 {
+        return out;
+    }
+    for y in 0..h2 {
+        let sy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..w2 {
+            let sx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+            let weights = [
+                (x0, y0, (1.0 - fx) * (1.0 - fy)),
+                (x1, y0, fx * (1.0 - fy)),
+                (x0, y1, (1.0 - fx) * fy),
+                (x1, y1, fx * fy),
+            ];
+            let at = (y * w2 + x) * 4;
+            for c in 0..4 {
+                let mut v = 0.0f32;
+                for &(px, py, wt) in &weights {
+                    v += f32::from(src[(py * w + px) * 4 + c]) * wt;
+                }
+                out[at + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Nearest-neighbor integer scale of a 1x encoded RGBA picture to `scale`x.
+fn scale_native_rgba(native: &[u8], [w, h]: [u32; 2], scale: u32, debug: [u8; 3]) -> Vec<u8> {
+    let s = scale as usize;
+    let (w, h) = (w as usize, h as usize);
+    let (ws, hs) = (w * s, h * s);
+    let mut out = vec![0u8; ws * hs * 4];
+    if native.len() != w * h * 4 {
+        return out;
+    }
+    for y in 0..hs {
+        for x in 0..ws {
+            let from = ((y / s) * w + x / s) * 4;
+            let alpha = native[from + 3];
+            let at = (y * ws + x) * 4;
+            if alpha == 0 {
+                continue;
+            }
+            let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
+            let rgb = super::hd_art::debug_tint(
+                [native[from], native[from + 1], native[from + 2]],
+                debug,
+            )
+            .map(lit);
+            out[at..at + 3].copy_from_slice(&rgb);
+            out[at + 3] = alpha;
+        }
+    }
+    out
+}
+
+/// A picture's twin texels at `scale` (2 or 4), premultiplied, level after level.
+fn twin_chain_scaled(
     native: &[u8],
     size: [u32; 2],
     art: Option<&[u8]>,
@@ -102,20 +169,78 @@ fn twin_chain(
     debug: [u8; 3],
     levels: u32,
     srgb: &SrgbTables,
+    scale: u32,
 ) -> Vec<u8> {
-    let full = size.map(|side| side * 2);
-    let mut chain = match art.filter(|art| own && art.len() == (full[0] * full[1] * 4) as usize) {
-        Some(art) => art
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, alpha]| {
-                let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
-                let [r, g, b] = super::hd_art::debug_tint([r, g, b], debug).map(lit);
-                [r, g, b, alpha]
-            })
-            .collect(),
-        None => compose_rgba_twin(native, size, art, debug),
+    let full = size.map(|side| side * scale);
+    let expected_full = (full[0] * full[1] * 4) as usize;
+    let expected_2x = (size[0] * 2 * size[1] * 2 * 4) as usize;
+
+    let mut chain = if scale == 2 {
+        match art.filter(|art| own && art.len() == expected_full) {
+            Some(art) => art
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, alpha]| {
+                    let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
+                    let [r, g, b] = super::hd_art::debug_tint([r, g, b], debug).map(lit);
+                    [r, g, b, alpha]
+                })
+                .collect(),
+            None => compose_rgba_twin(native, size, art, debug),
+        }
+    } else {
+        // scale == 4: accept native 4x art directly, or smoothly promote 2x art to 4x!
+        let promoted: Option<Vec<u8>> = match art {
+            Some(a) if a.len() == expected_full => None,
+            Some(a) if a.len() == expected_2x => Some(upscale_2x_rgba(a, size.map(|v| v * 2))),
+            _ => None,
+        };
+        let art_4x = match (&promoted, art) {
+            (Some(p), _) => Some(p.as_slice()),
+            (None, Some(a)) if a.len() == expected_full => Some(a),
+            _ => None,
+        };
+        match art_4x {
+            Some(a) if own => a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b, alpha]| {
+                    let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
+                    let [r, g, b] = super::hd_art::debug_tint([r, g, b], debug).map(lit);
+                    [r, g, b, alpha]
+                })
+                .collect(),
+            Some(a) => {
+                // Non-own-cover 4x art masked by 1x coverage
+                let s = 4usize;
+                let (w, h) = (size[0] as usize, size[1] as usize);
+                let (ws, hs) = (w * s, h * s);
+                let mut tex = vec![0u8; ws * hs * 4];
+                for y in 0..hs {
+                    for x in 0..ws {
+                        let from = ((y / s) * w + x / s) * 4;
+                        let alpha = native[from + 3];
+                        if alpha == 0 {
+                            continue;
+                        }
+                        let at = (y * ws + x) * 4;
+                        let src_rgb = if a[at + 3] > 0 {
+                            [a[at], a[at + 1], a[at + 2]]
+                        } else {
+                            [native[from], native[from + 1], native[from + 2]]
+                        };
+                        let lit = |c: u8| ((u32::from(c) * u32::from(alpha) + 127) / 255) as u8;
+                        let rgb = super::hd_art::debug_tint(src_rgb, debug).map(lit);
+                        tex[at..at + 3].copy_from_slice(&rgb);
+                        tex[at + 3] = alpha;
+                    }
+                }
+                tex
+            }
+            None => scale_native_rgba(native, size, scale, debug),
+        }
     };
     let mut start = 0;
     for level in 1..levels {
@@ -146,6 +271,19 @@ fn twin_chain(
         start = end;
     }
     chain
+}
+
+#[allow(dead_code)]
+fn twin_chain(
+    native: &[u8],
+    size: [u32; 2],
+    art: Option<&[u8]>,
+    own: bool,
+    debug: [u8; 3],
+    levels: u32,
+    srgb: &SrgbTables,
+) -> Vec<u8> {
+    twin_chain_scaled(native, size, art, own, debug, levels, srgb, 2)
 }
 
 /// FNV-1a 64 of a tile: width and height (u16 little-endian), then its RGBA.
@@ -358,6 +496,8 @@ pub struct RgbaTwin {
     objects: (PathBuf, std::collections::HashSet<u64>),
     /// Whether a picture of that folder cuts itself out by its own alpha.
     own_cover: bool,
+    /// Twin resolution multiplier relative to 1x (4 for objects/ overlays when GPU fits, else 2).
+    scale: u32,
     levels: u32,
     srgb: std::sync::Arc<SrgbTables>,
     /// The 1x page's encoded RGBA, until every picture's art is back.
@@ -411,6 +551,7 @@ impl RgbaTwin {
             dir,
             objects: (objects_dir, objects),
             own_cover,
+            scale: 2,
             levels: (mip_levels + 1).min(deepest),
             srgb: std::sync::Arc::new(SrgbTables::new()),
             rgba,
@@ -456,20 +597,21 @@ impl RgbaTwin {
         )
     }
 
-    /// Put `chain`, picture `index`'s texels (`twin_chain`), on the twin.
+    /// Put `chain`, picture `index`'s texels (`twin_chain_scaled`), on the twin.
     fn put_chain(&self, queue: &wgpu::Queue, texture: &wgpu::Texture, index: usize, chain: &[u8]) {
         let Some(&(origin, size)) = self.pictures.get(index) else {
             return;
         };
+        let scale = self.scale;
         let mut start = 0;
         for level in 0..self.levels {
             // Shadow stencils stand closer than the deeper levels' texels
             // (`atlas_mips::AtlasLayoutOptions::needs_mips`): they read the
             // first two only (`cover_texel` in `sprite_source.wgsl`).
-            if origin.iter().any(|at| (at * 2) % (1 << level) != 0) {
+            if origin.iter().any(|at| (at * scale) % (1 << level) != 0) {
                 return;
             }
-            let [width, height] = level_size(size.map(|side| side * 2), level);
+            let [width, height] = level_size(size.map(|side| side * scale), level);
             let end = start + (width * height * 4) as usize;
             let Some(texels) = chain.get(start..end).filter(|texels| !texels.is_empty()) else {
                 return;
@@ -479,8 +621,8 @@ impl RgbaTwin {
                     texture,
                     mip_level: level,
                     origin: wgpu::Origin3d {
-                        x: (origin[0] * 2) >> level,
-                        y: (origin[1] * 2) >> level,
+                        x: (origin[0] * scale) >> level,
+                        y: (origin[1] * scale) >> level,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
@@ -520,6 +662,140 @@ impl RgbaTwin {
         if self.complete { self.generation } else { 0 }
     }
 
+    /// Synchronously decode (in parallel via `HdLoader`) and upload every picture
+    /// of this twin during match loading so Frame 1 renders in full HD with zero
+    /// 1x->HD flash.
+    pub fn preload_sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        make: impl FnOnce(&wgpu::TextureView) -> wgpu::BindGroup,
+    ) {
+        if self.complete || self.left_out {
+            return;
+        }
+        if self.texture.is_none() {
+            let max = device.limits().max_texture_dimension_2d;
+            if self.own_cover
+                && !self.objects.1.is_empty()
+                && self.size[0] * 4 <= max
+                && self.size[1] * 4 <= max
+            {
+                self.scale = 4;
+                self.levels = (self.levels + 1).min(MAX_LEVELS);
+            } else {
+                self.scale = 2;
+            }
+            let size = self.size.map(|side| side * self.scale);
+            if size[0] > max || size[1] > max {
+                self.left_out = true;
+                self.rgba = Vec::new();
+                return;
+            }
+            self.levels = self.levels.min(size[0].min(size[1]).ilog2() + 1);
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                texture_binding_view_dimension: None,
+                label: Some(self.label),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: self.levels,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.binding = Some(make(&texture.create_view(&Default::default())));
+            self.texture = Some(texture);
+            log::info!(
+                "HD art preload: {} {}x twin {}x{}, {} pictures",
+                self.label,
+                self.scale,
+                size[0],
+                size[1],
+                self.pictures.len()
+            );
+        }
+
+        let Some(texture) = self.texture.take() else {
+            return;
+        };
+        let scales = if self.scale == 4 {
+            OBJECT_SCALES_4X
+        } else {
+            OBJECT_SCALES_2X
+        };
+        let mut loader = self
+            .loader
+            .take()
+            .unwrap_or_else(|| HdLoader::new("HD terrain preloader"));
+        while self.asked < self.pictures.len() || loader.in_flight() > 0 {
+            while self.asked < self.pictures.len() && loader.in_flight() < MAX_IN_FLIGHT {
+                let index = self.asked;
+                let (path, _size2, native, own) = self.art_path(index);
+                let (native_size, debug, levels, scale) =
+                    (self.pictures[index].1, self.debug, self.levels, self.scale);
+                let srgb = std::sync::Arc::clone(&self.srgb);
+                loader.request_prepared_scaled(
+                    index as u64,
+                    path,
+                    native_size,
+                    scales,
+                    Box::new(move |art| {
+                        let art = Some(art.as_slice());
+                        twin_chain_scaled(
+                            &native,
+                            native_size,
+                            art,
+                            own,
+                            debug,
+                            levels,
+                            &srgb,
+                            scale,
+                        )
+                    }),
+                );
+                self.asked += 1;
+            }
+            let mut drained = false;
+            while let Some(loaded) = loader.take() {
+                drained = true;
+                match loaded.rgba {
+                    Some(chain) => {
+                        self.put_chain(queue, &texture, loaded.key as usize, &chain);
+                    }
+                    None => {
+                        let index = loaded.key as usize;
+                        let (origin, size) = self.pictures[index];
+                        let native = self.picture(origin, size);
+                        let chain = twin_chain_scaled(
+                            &native,
+                            size,
+                            None,
+                            false,
+                            self.debug,
+                            self.levels,
+                            &self.srgb,
+                            self.scale,
+                        );
+                        self.put_chain(queue, &texture, index, &chain);
+                    }
+                }
+                self.generation += 1;
+            }
+            if !drained && loader.in_flight() > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        self.texture = Some(texture);
+        self.rgba = Vec::new();
+        self.loader = None;
+        self.complete = true;
+    }
+
     /// Put the twin's binding (`make` makes it from the twin's view) in
     /// `slot` when `on`, making the twin first and reading more of its art;
     /// otherwise the 1x binding back. Returns whether the twin's is in.
@@ -532,8 +808,19 @@ impl RgbaTwin {
         make: impl FnOnce(&wgpu::TextureView) -> wgpu::BindGroup,
     ) -> bool {
         if on && !self.left_out && self.texture.is_none() {
-            let size = self.size.map(|side| side * 2);
             let max = device.limits().max_texture_dimension_2d;
+            // Upgrade overlay/objects twins to 4x when the GPU texture limit holds 4x!
+            if self.own_cover
+                && !self.objects.1.is_empty()
+                && self.size[0] * 4 <= max
+                && self.size[1] * 4 <= max
+            {
+                self.scale = 4;
+                self.levels = (self.levels + 1).min(MAX_LEVELS);
+            } else {
+                self.scale = 2;
+            }
+            let size = self.size.map(|side| side * self.scale);
             if size[0] > max || size[1] > max {
                 log::warn!(
                     "HD art: the {} twin ({}x{}) is past this GPU's {max} px; it stays 1x",
@@ -565,8 +852,9 @@ impl RgbaTwin {
                 self.binding = Some(make(&texture.create_view(&Default::default())));
                 self.texture = Some(texture);
                 log::info!(
-                    "HD art: {} twin {}x{}, {} pictures",
+                    "HD art: {} {}x twin {}x{}, {} pictures",
                     self.label,
+                    self.scale,
                     size[0],
                     size[1],
                     self.pictures.len()
@@ -588,22 +876,38 @@ impl RgbaTwin {
                         let index = loaded.key as usize;
                         let (origin, size) = self.pictures[index];
                         let native = self.picture(origin, size);
-                        let (debug, levels, srgb) = (self.debug, self.levels, &self.srgb);
-                        let chain = twin_chain(&native, size, None, false, debug, levels, srgb);
+                        let (debug, levels, srgb, scale) =
+                            (self.debug, self.levels, &self.srgb, self.scale);
+                        let chain =
+                            twin_chain_scaled(&native, size, None, false, debug, levels, srgb, scale);
                         self.put_chain(queue, texture, index, &chain);
                     }
                 }
                 self.generation += 1;
             }
             if on && self.asked < self.pictures.len() {
+                let scales = if self.scale == 4 {
+                    OBJECT_SCALES_4X
+                } else {
+                    OBJECT_SCALES_2X
+                };
                 if super::hd_art::read_at_once() {
                     for index in self.asked..self.pictures.len() {
-                        let (path, size, native, own) = self.art_path(index);
-                        let art = super::hd_loader::read_picture(&path, size);
-                        let size = self.pictures[index].1;
-                        let (debug, levels, srgb) = (self.debug, self.levels, &self.srgb);
-                        let art = art.as_deref();
-                        let chain = twin_chain(&native, size, art, own, debug, levels, srgb);
+                        let (path, _size2, native, own) = self.art_path(index);
+                        let native_size = self.pictures[index].1;
+                        let art = super::hd_loader::read_picture_any_scale(&path, native_size, scales);
+                        let (debug, levels, srgb, scale) =
+                            (self.debug, self.levels, &self.srgb, self.scale);
+                        let chain = twin_chain_scaled(
+                            &native,
+                            native_size,
+                            art.as_deref(),
+                            own,
+                            debug,
+                            levels,
+                            srgb,
+                            scale,
+                        );
                         self.put_chain(queue, texture, index, &chain);
                         self.generation += 1;
                     }
@@ -616,19 +920,29 @@ impl RgbaTwin {
                             .is_none_or(|loader| loader.in_flight() < MAX_IN_FLIGHT)
                     {
                         let index = self.asked;
-                        let (path, size, native, own) = self.art_path(index);
-                        let (native_size, debug, levels) =
-                            (self.pictures[index].1, self.debug, self.levels);
+                        let (path, _size2, native, own) = self.art_path(index);
+                        let (native_size, debug, levels, scale) =
+                            (self.pictures[index].1, self.debug, self.levels, self.scale);
                         let srgb = std::sync::Arc::clone(&self.srgb);
                         self.loader
                             .get_or_insert_with(|| HdLoader::new("HD terrain reader"))
-                            .request_prepared(
+                            .request_prepared_scaled(
                                 index as u64,
                                 path,
-                                size,
+                                native_size,
+                                scales,
                                 Box::new(move |art| {
                                     let art = Some(art.as_slice());
-                                    twin_chain(&native, native_size, art, own, debug, levels, &srgb)
+                                    twin_chain_scaled(
+                                        &native,
+                                        native_size,
+                                        art,
+                                        own,
+                                        debug,
+                                        levels,
+                                        &srgb,
+                                        scale,
+                                    )
                                 }),
                             );
                         self.asked += 1;

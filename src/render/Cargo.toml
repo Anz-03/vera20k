@@ -89,6 +89,7 @@ log = { workspace = true }
 # Shaping, bidirectional text, line breaking and font fallback of every
 # interface string (text_engine); only VERA's bundled fonts are registered.
 parley = { version = "0.12", default-features = false, features = ["std"] }
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data", "auto"] }
 # Glyph outlines for the runs parley shapes (text_engine/pixels.rs).
 swash = { version = "0.2.10", default-features = false, features = ["std", "render"] }
 # Texture atlases and debug images: PNG and the window icon's ICO only.

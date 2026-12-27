@@ -277,6 +277,21 @@ impl CenteredShapeStrip {
             None => {
                 let palette = ui_art_candidates(assets, pal_name)
                     .find_map(|asset| Palette::from_bytes(asset.bytes).ok())?;
+                #[cfg(not(test))]
+                if crate::render::hd_art::pack_available()
+                    && matches!(shp_name, "pips.shp" | "pipbrd.shp")
+                {
+                    if let Some(hd) = Self::from_hd_pips_on_device(
+                        device,
+                        queue,
+                        batch,
+                        shp.as_ref()?,
+                        &palette,
+                        shp_name == "pipbrd.shp",
+                    ) {
+                        return Some(hd);
+                    }
+                }
                 Self::from_shp_on_device(device, queue, batch, shp.as_ref()?, &palette)?
             }
         };
@@ -370,6 +385,254 @@ impl CenteredShapeStrip {
                 atlas_h,
                 Some(&indices),
             ),
+            atlas_w: atlas_w as f32,
+            atlas_h: atlas_h as f32,
+            shape_w: u32::from(shp.width),
+            shape_h: u32::from(shp.height),
+            frames,
+        })
+    }
+
+    /// 4x HD glossy beveled health-bar pips and smooth borders (`pips.shp` / `pipbrd.shp`).
+    /// Keeps 1x logical `atlas_w`/`atlas_h` and frame metrics so every caller's
+    /// normalized UVs and placement remain pixel-exact while sampling a 4x linear HD strip.
+    #[cfg(not(test))]
+    fn from_hd_pips_on_device(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &BatchRenderer,
+        shp: &ShpFile,
+        palette: &Palette,
+        is_border: bool,
+    ) -> Option<Self> {
+        const SCALE: u32 = 4;
+        let shp_frames = &shp.frames;
+        let atlas_w: u32 = shp_frames
+            .iter()
+            .map(|f| u32::from(f.frame_width))
+            .sum::<u32>()
+            .max(1);
+        let atlas_h: u32 = shp_frames
+            .iter()
+            .map(|f| u32::from(f.frame_height))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let hd_w = atlas_w * SCALE;
+        let hd_h = atlas_h * SCALE;
+        if hd_w.max(hd_h) > device.limits().max_texture_dimension_2d {
+            return None;
+        }
+        let mut hd_rgba = vec![0u8; (hd_w * hd_h * 4) as usize];
+        let mut frames = Vec::with_capacity(shp_frames.len());
+        let mut x = 0u32;
+        for (frame_index, frame) in shp_frames.iter().enumerate() {
+            let (w, h) = (u32::from(frame.frame_width), u32::from(frame.frame_height));
+            let frame_rgba = shp.frame_to_rgba(frame_index, palette).ok()?;
+            if w > 0 && h > 0 {
+                let fw4 = w * SCALE;
+                let fh4 = h * SCALE;
+                if is_border {
+                    // TRUE 4x mathematical vector redraw of `pipbrd.shp` (tank 144x16 / infantry 72x16):
+                    // crisp 1px metallic outer bevel frame + dark recessed interior track.
+                    for py4 in 0..fh4 {
+                        for px4 in 0..fw4 {
+                            let edge_x = px4 == 0 || px4 + 1 == fw4;
+                            let edge_y = py4 == 0 || py4 + 1 == fh4;
+                            let inner_x = px4 == 1 || px4 + 2 == fw4;
+                            let inner_y = py4 == 1 || py4 + 2 == fh4;
+                            let rgb = if edge_x || edge_y {
+                                [14u8, 16, 20, 255]
+                            } else if inner_y && py4 == 1 || inner_x && px4 == 1 {
+                                [196u8, 206, 218, 255]
+                            } else if inner_y || inner_x {
+                                [92u8, 100, 112, 255]
+                            } else {
+                                [18u8, 22, 26, 235]
+                            };
+                            let dst = ((py4 * hd_w + (x * SCALE + px4)) * 4) as usize;
+                            hd_rgba[dst..dst + 4].copy_from_slice(&rgb);
+                        }
+                    }
+                } else if frame_index <= 5 && w == 10 && h == 7 {
+                    // TRUE 4x mathematical vector redraw of RA2's iconic isometric 2:1
+                    // diagonal building health bar jewel (40x28 per pip, zero bilinear blur!).
+                    let (base, hi, lo) = match frame_index {
+                        0 => ([48.0f32, 52.0, 58.0], [82.0, 88.0, 96.0], [22.0, 25.0, 30.0]),
+                        1 => ([18.0, 218.0, 62.0], [132.0, 255.0, 152.0], [6.0, 118.0, 28.0]),
+                        2 => ([242.0, 186.0, 24.0], [255.0, 238.0, 128.0], [156.0, 102.0, 8.0]),
+                        3 => ([178.0, 184.0, 192.0], [235.0, 242.0, 248.0], [92.0, 98.0, 106.0]),
+                        4 => ([232.0, 36.0, 36.0], [255.0, 132.0, 124.0], [130.0, 12.0, 12.0]),
+                        _ => ([64.0, 158.0, 242.0], [164.0, 222.0, 255.0], [24.0, 82.0, 156.0]),
+                    };
+                    // Isometric 2:1 diamond/parallelogram matching RA2's (-4,+2) diagonal bar:
+                    // centered at (5.0, 3.5) in 1x units -> exact crisp 40x28 vector prism.
+                    let cx = fw4 as f32 * 0.5;
+                    let cy = fh4 as f32 * 0.5;
+                    for py4 in 0..fh4 {
+                        let dy = (py4 as f32 + 0.5 - cy) / (SCALE as f32);
+                        for px4 in 0..fw4 {
+                            let dx = (px4 as f32 + 0.5 - cx) / (SCALE as f32);
+                            // Rotated 2:1 isometric axes matching (-4, +2) bar direction
+                            let u = dx * 0.8944 - dy * 0.4472; // along bar
+                            let v = dx * 0.4472 + dy * 0.8944; // across bar
+                            let du = u.abs() - 1.95;
+                            let dv = v.abs() - 1.45;
+                            let sd = (du.max(0.0).powi(2) + dv.max(0.0).powi(2)).sqrt()
+                                + du.max(dv).min(0.0);
+                            let out_a = ((0.62 - sd) / 0.35).clamp(0.0, 1.0);
+                            if out_a <= 0.005 {
+                                continue;
+                            }
+                            let inner_a = ((-0.05 - sd) / 0.30).clamp(0.0, 1.0);
+                            // Crisp 3D top-left glossy bevel + bottom-right shadow bevel
+                            let bevel = ((-v / 1.45) * 0.55 + (-u / 1.95) * 0.25).clamp(-1.0, 1.0);
+                            let mut rgb = if bevel >= 0.0 {
+                                [
+                                    base[0] + (hi[0] - base[0]) * bevel,
+                                    base[1] + (hi[1] - base[1]) * bevel,
+                                    base[2] + (hi[2] - base[2]) * bevel,
+                                ]
+                            } else {
+                                let k = -bevel;
+                                [
+                                    base[0] + (lo[0] - base[0]) * k,
+                                    base[1] + (lo[1] - base[1]) * k,
+                                    base[2] + (lo[2] - base[2]) * k,
+                                ]
+                            };
+                            // Crisp dark outline so every individual jewel pops sharply
+                            for c in 0..3 {
+                                rgb[c] = 10.0 * (1.0 - inner_a) + rgb[c] * inner_a;
+                            }
+                            let dst = ((py4 * hd_w + (x * SCALE + px4)) * 4) as usize;
+                            hd_rgba[dst] = rgb[0].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 1] = rgb[1].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 2] = rgb[2].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 3] = (out_a * 255.0).round() as u8;
+                        }
+                    }
+                } else if (16..=19).contains(&frame_index) && w <= 4 && h <= 4 {
+                    // TRUE 4x mathematical vector redraw of unit overhead health bar cells (8x8):
+                    // crisp 1px dark divider on right/bottom, glossy top specular highlight, vivid core.
+                    let (base, hi, lo) = match frame_index {
+                        16 => ([18.0f32, 224.0, 68.0], [148.0, 255.0, 168.0], [8.0, 128.0, 32.0]),
+                        17 => ([246.0, 192.0, 28.0], [255.0, 242.0, 140.0], [160.0, 108.0, 10.0]),
+                        18 => ([236.0, 38.0, 38.0], [255.0, 138.0, 130.0], [136.0, 14.0, 14.0]),
+                        _ => ([28.0, 32.0, 38.0], [44.0, 48.0, 56.0], [14.0, 16.0, 20.0]),
+                    };
+                    for py4 in 0..fh4 {
+                        let ny = (py4 as f32 + 0.5) / (fh4 as f32);
+                        for px4 in 0..fw4 {
+                            let is_div = px4 + 1 == fw4 || py4 + 1 == fh4;
+                            let rgb = if is_div {
+                                [10.0, 14.0, 16.0]
+                            } else if ny < 0.35 {
+                                let t = (0.35 - ny) / 0.35;
+                                [
+                                    base[0] + (hi[0] - base[0]) * t,
+                                    base[1] + (hi[1] - base[1]) * t,
+                                    base[2] + (hi[2] - base[2]) * t,
+                                ]
+                            } else {
+                                let t = ((ny - 0.35) / 0.65).clamp(0.0, 1.0);
+                                [
+                                    base[0] + (lo[0] - base[0]) * t,
+                                    base[1] + (lo[1] - base[1]) * t,
+                                    base[2] + (lo[2] - base[2]) * t,
+                                ]
+                            };
+                            let dst = ((py4 * hd_w + (x * SCALE + px4)) * 4) as usize;
+                            hd_rgba[dst] = rgb[0].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 1] = rgb[1].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 2] = rgb[2].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 3] = 255;
+                        }
+                    }
+                } else {
+                    // Remaining icon frames (veteran chevrons, elite star, wrench, etc.):
+                    // crisp 4x contour-smoothed upscale.
+                    let sample = |sx: isize, sy: isize| -> [f32; 4] {
+                        let cx = sx.clamp(0, w as isize - 1) as u32;
+                        let cy = sy.clamp(0, h as isize - 1) as u32;
+                        let off = ((cy * w + cx) * 4) as usize;
+                        [
+                            f32::from(frame_rgba[off]),
+                            f32::from(frame_rgba[off + 1]),
+                            f32::from(frame_rgba[off + 2]),
+                            f32::from(frame_rgba[off + 3]) / 255.0,
+                        ]
+                    };
+                    for py4 in 0..fh4 {
+                        let sy = (py4 as f32 + 0.5) / (SCALE as f32) - 0.5;
+                        let y0 = sy.floor() as isize;
+                        let fy = sy - y0 as f32;
+                        for px4 in 0..fw4 {
+                            let sx = (px4 as f32 + 0.5) / (SCALE as f32) - 0.5;
+                            let x0 = sx.floor() as isize;
+                            let fx = sx - x0 as f32;
+                            let c00 = sample(x0, y0);
+                            let c10 = sample(x0 + 1, y0);
+                            let c01 = sample(x0, y0 + 1);
+                            let c11 = sample(x0 + 1, y0 + 1);
+                            let w00 = (1.0 - fx) * (1.0 - fy);
+                            let w10 = fx * (1.0 - fy);
+                            let w01 = (1.0 - fx) * fy;
+                            let w11 = fx * fy;
+                            let a_lin = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+                            let t = ((a_lin - 0.32) / 0.36).clamp(0.0, 1.0);
+                            let alpha = t * t * (3.0 - 2.0 * t);
+                            if alpha <= 0.002 {
+                                continue;
+                            }
+                            let mut rgb = [0.0f32; 3];
+                            let mut wsum = 0.0f32;
+                            for (c, wt) in [(c00, w00), (c10, w10), (c01, w01), (c11, w11)] {
+                                if c[3] > 0.0 {
+                                    let eff = wt * c[3];
+                                    rgb[0] += c[0] * eff;
+                                    rgb[1] += c[1] * eff;
+                                    rgb[2] += c[2] * eff;
+                                    wsum += eff;
+                                }
+                            }
+                            if wsum > 0.0 {
+                                rgb[0] /= wsum;
+                                rgb[1] /= wsum;
+                                rgb[2] /= wsum;
+                            }
+                            let dst = ((py4 * hd_w + (x * SCALE + px4)) * 4) as usize;
+                            hd_rgba[dst] = rgb[0].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 1] = rgb[1].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 2] = rgb[2].clamp(0.0, 255.0).round() as u8;
+                            hd_rgba[dst + 3] = (alpha * 255.0).round() as u8;
+                        }
+                    }
+                }
+            }
+            frames.push(CenteredShapeFrame {
+                x,
+                w,
+                h,
+                offset: (
+                    i32::from(frame.frame_x) - i32::from(shp.width / 2),
+                    i32::from(frame.frame_y) - i32::from(shp.height / 2),
+                ),
+                raw_offset: (i32::from(frame.frame_x), i32::from(frame.frame_y)),
+            });
+            x += w;
+        }
+        let (_, texture) = batch.create_updatable_texture(
+            device,
+            queue,
+            &hd_rgba,
+            hd_w,
+            hd_h,
+            wgpu::FilterMode::Linear,
+        );
+        Some(Self {
+            native_sheet: false,
+            texture,
             atlas_w: atlas_w as f32,
             atlas_h: atlas_h as f32,
             shape_w: u32::from(shp.width),

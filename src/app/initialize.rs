@@ -1113,7 +1113,9 @@ impl App {
         // `[VERA] SkipIntro=` starts straight at the main menu: no logo, no
         // splash and no first-run intro, which stays due for a later start.
         // The load then runs behind the black frame presented below.
-        bit_font.set_noto(options_profile.font().uses_noto());
+        bit_font.set_noto(
+            options_profile.font().uses_noto() || crate::render::hd_art::pack_available(),
+        );
         let play_startup = process_movies && !options_profile.skip_intro();
         let mut startup_splash = if play_startup {
             startup_asset_manager.as_ref().and_then(|assets| {

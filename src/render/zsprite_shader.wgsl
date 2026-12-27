@@ -291,9 +291,9 @@ fn zsprite_split_emissive(input: VertexOutput) -> bool {
 
 // A body that stores its Z has no soft edge: a faint pixel's Z would keep out
 // the piece that joins on to it there (a bridge's next span).
-fn whole_cover(src: FilteredSource) -> FilteredSource {
+fn whole_cover(src: FilteredSource, source_palette: u32) -> FilteredSource {
     var whole = src;
-    if source_cover() {
+    if source_cover() || source_hd() || source_shp_hd_for(source_palette) {
         whole.color.a = select(0.0, 1.0, src.color.a >= 0.5);
     }
     return whole;
@@ -343,7 +343,7 @@ fn zsprite_store(input: VertexOutput, src: FilteredSource, index: u32, z: i32) -
 // reach one through the signed manual compare (`shp_needs_manual_depth`).
 @fragment
 fn fs_main(input: VertexOutput) -> FragOutput {
-    let index: u32 = lit_index(input.uv);
+    let index: u32 = lit_index_for(input.uv, input.source_palette);
     let src = sampled_source_lit_rect(
         input.uv,
         input.source_rect,
@@ -363,14 +363,14 @@ fn fs_main(input: VertexOutput) -> FragOutput {
 
 @fragment
 fn fs_write(input: VertexOutput) -> FragOutput {
-    let index: u32 = lit_index(input.uv);
+    let index: u32 = lit_index_for(input.uv, input.source_palette);
     let src = whole_cover(sampled_source_lit_rect(
         input.uv,
         input.source_rect,
         index,
         input.source_palette,
         zsprite_split_emissive(input),
-    ));
+    ), input.source_palette);
     if (src.color.a < 0.01) {
         discard;
     }
@@ -392,14 +392,14 @@ struct CountedFragOutput {
 
 @fragment
 fn fs_counted(input: VertexOutput) -> CountedFragOutput {
-    let index: u32 = lit_index(input.uv);
+    let index: u32 = lit_index_for(input.uv, input.source_palette);
     let src = whole_cover(sampled_source_lit_rect(
         input.uv,
         input.source_rect,
         index,
         input.source_palette,
         zsprite_split_emissive(input),
-    ));
+    ), input.source_palette);
     if (src.color.a < 0.01) {
         discard;
     }
@@ -416,14 +416,14 @@ fn fs_counted(input: VertexOutput) -> CountedFragOutput {
 
 @fragment
 fn fs_counted_write(input: VertexOutput) -> CountedFragOutput {
-    let index: u32 = lit_index(input.uv);
+    let index: u32 = lit_index_for(input.uv, input.source_palette);
     let src = whole_cover(sampled_source_lit_rect(
         input.uv,
         input.source_rect,
         index,
         input.source_palette,
         zsprite_split_emissive(input),
-    ));
+    ), input.source_palette);
     if (src.color.a < 0.01) {
         discard;
     }

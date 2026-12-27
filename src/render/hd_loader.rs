@@ -33,12 +33,16 @@ struct Job {
     key: u64,
     path: PathBuf,
     size: [u32; 2],
+    scales: Option<&'static [u32]>,
     prepare: Option<Prepare>,
 }
 
 impl Job {
     fn run(self) -> Loaded {
-        let rgba = read_picture(&self.path, self.size);
+        let rgba = match self.scales {
+            Some(scales) => read_picture_any_scale(&self.path, self.size, scales),
+            None => read_picture(&self.path, self.size),
+        };
         Loaded {
             key: self.key,
             rgba: match self.prepare {
@@ -76,6 +80,20 @@ pub fn read_picture(path: &Path, size: [u32; 2]) -> Option<Vec<u8>> {
         return None;
     }
     decode_picture(&bytes, size)
+}
+
+/// The picture named `path` as RGBA when its dimensions match `base_size * s`
+/// for any scale `s` in `scales`, else `None`.
+pub fn read_picture_any_scale(path: &Path, base_size: [u32; 2], scales: &[u32]) -> Option<Vec<u8>> {
+    let bytes =
+        crate::util::content_crypt::read_bounded(&resolve(path)?, MAX_HD_PICTURE_BYTES).ok()?;
+    let header = crate::assets::picture_file::PictureHeader::read(&bytes).ok()?;
+    let actual = [header.width, header.height];
+    scales
+        .iter()
+        .any(|&s| actual == [base_size[0].saturating_mul(s), base_size[1].saturating_mul(s)])
+        .then(|| decode_picture(&bytes, actual))
+        .flatten()
 }
 
 /// The caller checks the header dimensions before allocating the frame.
@@ -123,6 +141,24 @@ impl HdLoader {
             key,
             path,
             size,
+            scales: None,
+            prepare: None,
+        });
+    }
+
+    /// Read `path` accepting any dimension matching `base_size * s` for `s` in `scales`.
+    pub fn request_scaled(
+        &mut self,
+        key: u64,
+        path: PathBuf,
+        base_size: [u32; 2],
+        scales: &'static [u32],
+    ) {
+        self.send(Job {
+            key,
+            path,
+            size: base_size,
+            scales: Some(scales),
             prepare: None,
         });
     }
@@ -133,6 +169,25 @@ impl HdLoader {
             key,
             path,
             size,
+            scales: None,
+            prepare: Some(prepare),
+        });
+    }
+
+    /// [`Self::request_scaled`], handing the picture to `prepare` on the reader.
+    pub fn request_prepared_scaled(
+        &mut self,
+        key: u64,
+        path: PathBuf,
+        base_size: [u32; 2],
+        scales: &'static [u32],
+        prepare: Prepare,
+    ) {
+        self.send(Job {
+            key,
+            path,
+            size: base_size,
+            scales: Some(scales),
             prepare: Some(prepare),
         });
     }

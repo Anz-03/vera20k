@@ -453,6 +453,13 @@ impl EntityStore {
         );
     }
 
+    /// Whether this store is a detached presentation copy whose live entity
+    /// rows must not be read.
+    #[inline]
+    pub fn is_detached(&self) -> bool {
+        self.detached
+    }
+
     /// Whether `slot` still refers to the same live entity (not removed,
     /// replaced, or shifted by compaction).
     #[inline]

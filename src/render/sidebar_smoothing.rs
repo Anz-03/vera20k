@@ -65,11 +65,15 @@ impl SmoothSource {
         let row = stride * scale;
         let mut out = vec![0; row * self.size[1] as usize * scale * 4];
         let scaled_pieces = scale_pieces(&self.rgba, stride, &self.pieces, factor, hd_art);
-        for (&piece, scaled) in self.pieces.iter().zip(scaled_pieces) {
-            let [x, y, width, _] = piece.map(|value| value as usize);
+        let mut hd_rects: Vec<[usize; 4]> = Vec::new();
+        for (&piece, (scaled, is_hd)) in self.pieces.iter().zip(scaled_pieces) {
+            let [x, y, width, height] = piece.map(|value| value as usize);
             let Some(scaled) = scaled else {
                 continue;
             };
+            if is_hd {
+                hd_rects.push([x, y, width, height]);
+            }
             for (line, pixels) in scaled.chunks_exact(width * factor * 4).enumerate() {
                 for repeat in 0..block {
                     let start = ((y * scale + line * block + repeat) * row + x * scale) * 4;
@@ -91,6 +95,14 @@ impl SmoothSource {
         }
         for (index, _) in self.sharp.iter().enumerate().filter(|(_, sharp)| **sharp) {
             let [x, y] = [index % stride, index / stride];
+            // HD sidebar replacements already carry their own crisp labels; do
+            // not stamp the original 1x bitmap text back over them.
+            if hd_rects
+                .iter()
+                .any(|&[px, py, pw, ph]| x >= px && x < px + pw && y >= py && y < py + ph)
+            {
+                continue;
+            }
             let pixel = &self.rgba[index * 4..][..4];
             for line in y * scale..(y + 1) * scale {
                 let start = (line * row + x * scale) * 4;
@@ -159,8 +171,8 @@ pub fn cameo_name_pixels(
 }
 
 /// How far each pixel of a smooth copy moves from its source pixel's colour
-/// toward xBR's, in tenths. Full xBR, then half, looked too soft in play.
-const STRENGTH: u16 = 4;
+/// toward xBR's, in tenths.
+const STRENGTH: u16 = 9;
 
 /// [`scale_piece`] of each of `pieces`, in order: split among a few threads
 /// where the build has them, since with HD art on each piece opens and
@@ -171,8 +183,8 @@ fn scale_pieces(
     pieces: &[[u32; 4]],
     factor: usize,
     hd_art: bool,
-) -> Vec<Option<Vec<u8>>> {
-    let scale = |part: &[[u32; 4]]| -> Vec<Option<Vec<u8>>> {
+) -> Vec<(Option<Vec<u8>>, bool)> {
+    let scale = |part: &[[u32; 4]]| -> Vec<(Option<Vec<u8>>, bool)> {
         part.iter()
             .map(|&piece| scale_piece(rgba, stride, piece, factor, hd_art))
             .collect()
@@ -214,14 +226,14 @@ fn scale_piece(
     piece: [u32; 4],
     factor: usize,
     hd_art: bool,
-) -> Option<Vec<u8>> {
+) -> (Option<Vec<u8>>, bool) {
     let [_, _, width, height] = piece.map(|value| value as usize);
     if width == 0 || height == 0 {
-        return None;
+        return (None, false);
     }
     let pixels = piece_pixels(rgba, stride, piece);
     if hd_art && let Some(picture) = hd_picture(&pixels, width, height, factor) {
-        return Some(picture);
+        return (Some(picture), true);
     }
     let mut scaled = xbr::scale(&pixels, width, height, factor);
     let row = width * factor;
@@ -234,7 +246,7 @@ fn scale_piece(
             *channel = ((mixed + 5) / 10) as u8;
         }
     }
-    Some(scaled)
+    (Some(scaled), false)
 }
 
 fn piece_pixels(rgba: &[u8], stride: usize, piece: [u32; 4]) -> Vec<u8> {
@@ -268,10 +280,34 @@ fn hd_picture(pixels: &[u8], width: usize, height: usize, factor: usize) -> Opti
         )
     };
     let mut out = picture.into_raw();
-    let row = width * factor;
-    for (index, pixel) in out.chunks_exact_mut(4).enumerate() {
-        let [column, line] = [index % row / factor, index / row / factor];
-        pixel[3] = pixels[(line * width + column) * 4 + 3];
+    let dst_w = width * factor;
+    let dst_h = height * factor;
+    let inv_f = 1.0 / (factor as f32);
+    let sample_alpha = |x: isize, y: isize| -> f32 {
+        let cx = x.clamp(0, width as isize - 1) as usize;
+        let cy = y.clamp(0, height as isize - 1) as usize;
+        f32::from(pixels[(cy * width + cx) * 4 + 3]) / 255.0
+    };
+    for py in 0..dst_h {
+        let sy = (py as f32 + 0.5) * inv_f - 0.5;
+        let y0 = sy.floor() as isize;
+        let fy = sy - (y0 as f32);
+        for px in 0..dst_w {
+            let sx = (px as f32 + 0.5) * inv_f - 0.5;
+            let x0 = sx.floor() as isize;
+            let fx = sx - (x0 as f32);
+            let a00 = sample_alpha(x0, y0);
+            let a10 = sample_alpha(x0 + 1, y0);
+            let a01 = sample_alpha(x0, y0 + 1);
+            let a11 = sample_alpha(x0 + 1, y0 + 1);
+            let a = (a00 * (1.0 - fx) + a10 * fx) * (1.0 - fy)
+                + (a01 * (1.0 - fx) + a11 * fx) * fy;
+            // Crisp anti-aliased smoothstep silhouette: eliminates 1x stair-stepped
+            // edges on curved sidebar beads and rounded buttons without blurring.
+            let t = ((a - 0.35) / 0.30).clamp(0.0, 1.0);
+            let smooth_a = t * t * (3.0 - 2.0 * t);
+            out[(py * dst_w + px) * 4 + 3] = (smooth_a * 255.0).round() as u8;
+        }
     }
     Some(out)
 }

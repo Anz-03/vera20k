@@ -1359,6 +1359,10 @@ fn build_theme_atlas(
     // the extras nothing draws.
     let sidebar_pieces: Vec<[u32; 4]> = command_bar
         .entries()
+        .chain(in_game_shell.entries())
+        .chain(background_large.iter())
+        .chain(background_medium.iter())
+        .chain(background_small.iter())
         .chain(layout_art.entries())
         .chain(observer_art.entries())
         .chain(
@@ -1523,6 +1527,45 @@ fn render_all_radar_frames(shp: &ShpFile, palette: &Palette) -> (Vec<Vec<u8>>, [
                 .unwrap_or_else(|| vec![0u8; (canvas_w * canvas_h * 4) as usize])
         })
         .collect();
+    // If our HD pack supplies a 4x remastered radar emblem (pack/sidebar/<hash>.png)
+    // for frame 0 (Allied Eagle / Soviet Star / Yuri Crest), upgrade all radar
+    // animation frames to 4x (672x440) so the live radar crest renders in full 4K!
+    #[cfg(not(test))]
+    if let Some(frame0) = frames.first()
+        && let Some(dir) = crate::render::hd_art::pack_subdir("sidebar")
+    {
+        let hash = crate::render::hd_art::frame_hash(canvas_w, canvas_h, frame0);
+        let path = dir.join(format!("{hash:016x}.png"));
+        let w4 = canvas_w * 4;
+        let h4 = canvas_h * 4;
+        if let Some(hd0) = crate::render::hd_loader::read_picture(&path, [w4, h4]) {
+            let mut hd_frames = Vec::with_capacity(frames.len());
+            hd_frames.push(hd0);
+            for raw in frames.iter().skip(1) {
+                if let Some(im) = image::RgbaImage::from_raw(canvas_w, canvas_h, raw.clone()) {
+                    let up = image::imageops::resize(
+                        &im,
+                        w4,
+                        h4,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    hd_frames.push(up.into_raw());
+                } else {
+                    hd_frames.push(vec![0u8; (w4 * h4 * 4) as usize]);
+                }
+            }
+            log::info!(
+                "Pre-rendered {} HD 4x radar animation frames ({}x{}, logical={}x{}, frame0 hash={:016x})",
+                hd_frames.len(),
+                w4,
+                h4,
+                canvas_w,
+                canvas_h,
+                hash,
+            );
+            return (hd_frames, [canvas_w, canvas_h], content_insets);
+        }
+    }
     log::info!(
         "Pre-rendered {} radar animation frames ({}x{}, content insets: l={} t={} r={} b={})",
         frames.len(),

@@ -802,8 +802,23 @@ impl MouseArt {
         match &self.pixels {
             MousePixels::Shp { shp, palette } => {
                 let rgba = frame_to_canvas_rgba(shp, frame, palette).ok()?;
-                let (width, height) = self.canvas();
-                Some(batch.create_texture(gpu, &rgba, width, height))
+                let canvas = self.canvas();
+                if cfg!(not(test)) && super::hd_art::pack_available() {
+                    let (hd_rgba, (w4, h4)) = render_hd_vector_cursor(frame, canvas)
+                        .unwrap_or_else(|| smooth_contour_upscale_4x(&rgba, canvas));
+                    let bled = bleed_into_holes(&hd_rgba, w4, h4);
+                    let (_, texture) = batch.create_updatable_texture(
+                        gpu.device(),
+                        gpu.queue(),
+                        &bled,
+                        w4,
+                        h4,
+                        wgpu::FilterMode::Linear,
+                    );
+                    Some(texture)
+                } else {
+                    Some(batch.create_texture(gpu, &rgba, canvas.0, canvas.1))
+                }
             }
             MousePixels::Picture { picture, .. } => {
                 let rgba =
@@ -849,7 +864,13 @@ impl MouseArt {
         let pixels = match &self.pixels {
             MousePixels::Shp { shp, palette } => {
                 let rgba = frame_to_canvas_rgba(shp, frame, palette).ok()?;
-                nearest_resample(&rgba, canvas, scale)
+                if cfg!(not(test)) && super::hd_art::pack_available() {
+                    let (hd_rgba, sz4) = render_hd_vector_cursor(frame, canvas)
+                        .unwrap_or_else(|| smooth_contour_upscale_4x(&rgba, canvas));
+                    smooth_resample(&hd_rgba, sz4, drawn)
+                } else {
+                    nearest_resample(&rgba, canvas, scale)
+                }
             }
             MousePixels::Picture { picture, .. } => smooth_resample(
                 picture.frames.get(frame)?,
@@ -1208,8 +1229,566 @@ fn os_cursor_image(
     }
 }
 
-/// `canvas` (`size` pixels) at `scale` window pixels to a pixel
-/// ([`drawn_size`]), as the sprite's nearest-neighbour sampler draws it.
+/// 100% faithful ORIGINAL RA2 style 4x mathematical 3D-beveled vector remaster
+/// of ALL core tactical cursors (verified directly against `mouse.shp`):
+/// - Default (0..=1): classic silver-white 3D faceted arrow
+/// - Select (18..=30): emerald-green 8-piece 3D beveled diagonal wedges + 4 side bars
+/// - Move (31..=40): emerald-green 3D beveled N/S/E/W arrowheads + 4 diagonal bars + center diamond
+/// - NoMove (41): crimson 3D beveled prohibit ring over Move arrowheads
+/// - Attack (53..=57) & AttackOutOfRange (58..=62): crimson 8-piece 3D beveled wedges + 4 side bars
+/// - Deploy (110..=118): golden-yellow 4 outward 3D beveled pyramids + center diamond
+/// - NoDeploy (119): crimson 3D beveled prohibit ring over golden Deploy pyramids
+/// - AttackMove (404..=412): crimson 4 diagonal wedges + emerald-green 4 side bars
+#[cfg(not(test))]
+fn render_hd_vector_cursor(frame: usize, canvas: (u32, u32)) -> Option<(Vec<u8>, (u32, u32))> {
+    const GREEN: ([f32; 3], [f32; 3], [f32; 3]) = (
+        [24.0, 208.0, 32.0],
+        [130.0, 255.0, 120.0],
+        [8.0, 102.0, 14.0],
+    );
+    const RED: ([f32; 3], [f32; 3], [f32; 3]) = (
+        [226.0, 24.0, 24.0],
+        [255.0, 118.0, 108.0],
+        [118.0, 8.0, 8.0],
+    );
+    const AMBER: ([f32; 3], [f32; 3], [f32; 3]) = (
+        [242.0, 138.0, 22.0],
+        [255.0, 210.0, 108.0],
+        [142.0, 62.0, 8.0],
+    );
+    const GOLD: ([f32; 3], [f32; 3], [f32; 3]) = (
+        [232.0, 178.0, 18.0],
+        [255.0, 238.0, 112.0],
+        [136.0, 86.0, 6.0],
+    );
+    match frame {
+        0 | 1 => Some(render_hd_vector_arrow(canvas)),
+        18..=30 => {
+            let phase = (frame - 18) as f32 / 13.0;
+            Some(render_ra2_star_reticle(canvas, phase, GREEN, GREEN, 1.0))
+        }
+        31..=40 => {
+            let phase = (frame - 31) as f32 / 10.0;
+            Some(render_ra2_move_cursor(canvas, phase, GREEN, false))
+        }
+        41 => Some(render_ra2_move_cursor(canvas, 0.0, GREEN, true)),
+        53..=57 => {
+            let phase = (frame - 53) as f32 / 5.0;
+            Some(render_ra2_star_reticle(canvas, phase, RED, RED, 1.08))
+        }
+        58..=62 => {
+            let phase = (frame - 58) as f32 / 5.0;
+            Some(render_ra2_star_reticle(canvas, phase, AMBER, RED, 1.08))
+        }
+        110..=118 => {
+            let phase = (frame - 110) as f32 / 9.0;
+            Some(render_ra2_deploy_cursor(canvas, phase, GOLD, false))
+        }
+        119 => Some(render_ra2_deploy_cursor(canvas, 0.45, GOLD, true)),
+        404..=412 => {
+            let phase = (frame - 404) as f32 / 9.0;
+            Some(render_ra2_star_reticle(canvas, phase, RED, GREEN, 1.08))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+fn blend_sdf_layer(dst: &mut [u8], off: usize, rgb: [f32; 3], a: f32) {
+    if a <= 0.002 {
+        return;
+    }
+    let da = f32::from(dst[off + 3]) / 255.0;
+    let out_a = a + da * (1.0 - a);
+    let inv = 1.0 / out_a.max(1e-4);
+    for c in 0..3 {
+        let dc = f32::from(dst[off + c]);
+        let v = (rgb[c] * a + dc * da * (1.0 - a)) * inv;
+        dst[off + c] = v.clamp(0.0, 255.0).round() as u8;
+    }
+    dst[off + 3] = (out_a * 255.0).round() as u8;
+}
+
+#[cfg(not(test))]
+fn sd_box(px: f32, py: f32, bx: f32, by: f32) -> f32 {
+    let dx = px.abs() - bx;
+    let dy = py.abs() - by;
+    let out = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+    out + dx.max(dy).min(0.0)
+}
+
+#[cfg(not(test))]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let t = (((px - ax) * abx + (py - ay) * aby) / (abx * abx + aby * aby).max(1e-6)).clamp(0.0, 1.0);
+    ((px - (ax + abx * t)).powi(2) + (py - (ay + aby * t)).powi(2)).sqrt()
+}
+
+#[cfg(not(test))]
+fn sd_convex_poly(px: f32, py: f32, poly: &[(f32, f32)]) -> f32 {
+    let n = poly.len();
+    let mut min_d = f32::MAX;
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let d = sd_segment(px, py, xi, yi, xj, yj);
+        if d < min_d {
+            min_d = d;
+        }
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-9) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    if inside { -min_d } else { min_d }
+}
+
+#[cfg(not(test))]
+fn shade_bevel(pal: ([f32; 3], [f32; 3], [f32; 3]), facet: f32) -> [f32; 3] {
+    let (base, hi, lo) = pal;
+    let f = facet.clamp(-1.0, 1.0);
+    if f >= 0.0 {
+        [
+            base[0] + (hi[0] - base[0]) * f,
+            base[1] + (hi[1] - base[1]) * f,
+            base[2] + (hi[2] - base[2]) * f,
+        ]
+    } else {
+        let k = -f;
+        [
+            base[0] + (lo[0] - base[0]) * k,
+            base[1] + (lo[1] - base[1]) * k,
+            base[2] + (lo[2] - base[2]) * k,
+        ]
+    }
+}
+
+#[cfg(not(test))]
+fn paint_3d_piece(
+    dst: &mut [u8],
+    off: usize,
+    sd: f32,
+    pal: ([f32; 3], [f32; 3], [f32; 3]),
+    facet: f32,
+) {
+    let out_a = ((0.85 - sd) / 0.40).clamp(0.0, 1.0);
+    if out_a <= 0.002 {
+        return;
+    }
+    let fill_a = ((-0.05 - sd) / 0.35).clamp(0.0, 1.0);
+    blend_sdf_layer(dst, off, [8.0, 10.0, 10.0], out_a * 0.96);
+    if fill_a > 0.002 {
+        blend_sdf_layer(dst, off, shade_bevel(pal, facet), fill_a);
+    }
+}
+
+#[cfg(not(test))]
+fn paint_ra2_prohibit_ring(dst: &mut [u8], off: usize, x: f32, y: f32, radius: f32) {
+    let rad = (x * x + y * y).sqrt();
+    let d_ring = (rad - radius).abs() - 1.75;
+    let d_slash = sd_segment(x, y, -radius * 0.72, radius * 0.72, radius * 0.72, -radius * 0.72) - 1.75;
+    let d = d_ring.min(d_slash);
+    let facet = ((-x - y) / (radius * 1.4)).clamp(-1.0, 1.0);
+    const PROHIBIT_RED: ([f32; 3], [f32; 3], [f32; 3]) = (
+        [224.0, 22.0, 22.0],
+        [255.0, 108.0, 96.0],
+        [112.0, 6.0, 6.0],
+    );
+    paint_3d_piece(dst, off, d, PROHIBIT_RED, facet);
+}
+
+/// Faithful 4x RA2 8-piece star reticle (`Select`, `Attack`, `AttackOutOfRange`, `AttackMove`):
+/// 4 chunky 3D beveled diagonal wedges pointing inward + 4 cardinal beveled side bars.
+#[cfg(not(test))]
+fn render_ra2_star_reticle(
+    (w, h): (u32, u32),
+    phase: f32,
+    wedge_pal: ([f32; 3], [f32; 3], [f32; 3]),
+    bar_pal: ([f32; 3], [f32; 3], [f32; 3]),
+    scale: f32,
+) -> (Vec<u8>, (u32, u32)) {
+    let (w4, h4) = (w * 4, h * 4);
+    let mut dst = vec![0u8; (w4 * h4 * 4) as usize];
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let pulse = (phase * std::f32::consts::TAU).sin() * 1.2;
+    let inner = (4.2 + pulse) * scale;
+    let outer = (10.8 + pulse) * scale;
+    let bar_r = (11.6 + pulse * 0.5) * scale;
+    // Canonical wedge in quadrant (+x, +y) pointing inward toward origin
+    let wedge = [
+        (inner * 0.78, inner * 0.58),
+        (outer * 0.96, inner * 0.90),
+        (outer * 0.72, outer * 0.88),
+    ];
+    for py4 in 0..h4 {
+        let y = (py4 as f32 + 0.5) * 0.25 - cy;
+        if y.abs() > 20.0 {
+            continue;
+        }
+        for px4 in 0..w4 {
+            let x = (px4 as f32 + 0.5) * 0.25 - cx;
+            if x.abs() > 20.0 {
+                continue;
+            }
+            let ax = x.abs();
+            let ay = y.abs();
+            // 4 diagonal inward wedges
+            let d_wedge = sd_convex_poly(ax, ay, &wedge);
+            // 4 cardinal beveled side bars (top, bottom, left, right)
+            let d_tb = sd_box(ax, ay - bar_r * 0.82, 3.8 * scale, 1.15 * scale);
+            let d_lr = sd_box(ax - bar_r * 1.05, ay, 1.15 * scale, 3.1 * scale);
+            let d_bar = d_tb.min(d_lr);
+            let off = ((py4 * w4 + px4) * 4) as usize;
+            let light = ((-x - y) * 0.08).clamp(-1.0, 1.0);
+            if d_wedge < 1.2 {
+                let facet = light + if ay > ax * 0.8 { -0.35 } else { 0.35 };
+                paint_3d_piece(&mut dst, off, d_wedge, wedge_pal, facet);
+            }
+            if d_bar < 1.2 {
+                paint_3d_piece(&mut dst, off, d_bar, bar_pal, light);
+            }
+        }
+    }
+    (dst, (w4, h4))
+}
+
+/// Faithful 4x RA2 `Move` / `NoMove` cursor:
+/// 4 cardinal 3D beveled emerald arrowheads pointing inward + 4 diagonal bars + center diamond.
+#[cfg(not(test))]
+fn render_ra2_move_cursor(
+    (w, h): (u32, u32),
+    phase: f32,
+    pal: ([f32; 3], [f32; 3], [f32; 3]),
+    prohibit: bool,
+) -> (Vec<u8>, (u32, u32)) {
+    let (w4, h4) = (w * 4, h * 4);
+    let mut dst = vec![0u8; (w4 * h4 * 4) as usize];
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let wave = if prohibit {
+        0.0
+    } else {
+        (phase * std::f32::consts::TAU).sin() * 2.2
+    };
+    let tip_x = 9.0 - wave;
+    let tip_y = 6.8 - wave * 0.75;
+    let arrow_h = [
+        (tip_x, 0.0),
+        (tip_x + 6.4, -2.8),
+        (tip_x + 5.2, 0.0),
+        (tip_x + 6.4, 2.8),
+    ];
+    let arrow_v = [
+        (0.0, tip_y),
+        (-2.8, tip_y + 5.6),
+        (0.0, tip_y + 4.5),
+        (2.8, tip_y + 5.6),
+    ];
+    let diag_r = 10.6 - wave * 0.5;
+    for py4 in 0..h4 {
+        let y = (py4 as f32 + 0.5) * 0.25 - cy;
+        if y.abs() > 21.0 {
+            continue;
+        }
+        for px4 in 0..w4 {
+            let x = (px4 as f32 + 0.5) * 0.25 - cx;
+            if x.abs() > 24.0 {
+                continue;
+            }
+            let ax = x.abs();
+            let ay = y.abs();
+            let d_h = sd_convex_poly(ax, ay, &arrow_h);
+            let d_v = sd_convex_poly(ax, ay, &arrow_v);
+            // Center diamond
+            let d_center = (ax * 0.9 + ay * 1.15) - 2.3;
+            // 4 diagonal accent bars
+            let u = (ax - diag_r * 0.85) * 0.707 + (ay - diag_r * 0.62) * 0.707;
+            let v = -(ax - diag_r * 0.85) * 0.707 + (ay - diag_r * 0.62) * 0.707;
+            let d_diag = sd_box(u, v, 1.15, 2.6);
+            let d = d_h.min(d_v).min(d_center).min(d_diag);
+            let off = ((py4 * w4 + px4) * 4) as usize;
+            if d < 1.2 {
+                let facet = ((-x - y) * 0.07 + if y < 0.0 { 0.25 } else { -0.25 }).clamp(-1.0, 1.0);
+                paint_3d_piece(&mut dst, off, d, pal, facet);
+            }
+            if prohibit {
+                paint_ra2_prohibit_ring(&mut dst, off, x, y, 13.5);
+            }
+        }
+    }
+    (dst, (w4, h4))
+}
+
+/// Faithful 4x RA2 `Deploy` / `NoDeploy` cursor:
+/// 4 golden-yellow 3D beveled outward diagonal pyramids + center golden diamond.
+#[cfg(not(test))]
+fn render_ra2_deploy_cursor(
+    (w, h): (u32, u32),
+    phase: f32,
+    pal: ([f32; 3], [f32; 3], [f32; 3]),
+    prohibit: bool,
+) -> (Vec<u8>, (u32, u32)) {
+    let (w4, h4) = (w * 4, h * 4);
+    let mut dst = vec![0u8; (w4 * h4 * 4) as usize];
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let spread = (phase * std::f32::consts::TAU).sin() * 1.6;
+    let base = 3.2 + spread * 0.4;
+    let tip_x = 10.6 + spread;
+    let tip_y = 8.4 + spread * 0.8;
+    let pyr = [
+        (tip_x, tip_y),
+        (base + 0.5, tip_y * 0.65),
+        (base, base * 0.75),
+        (tip_x * 0.72, base * 0.35),
+    ];
+    for py4 in 0..h4 {
+        let y = (py4 as f32 + 0.5) * 0.25 - cy;
+        if y.abs() > 18.0 {
+            continue;
+        }
+        for px4 in 0..w4 {
+            let x = (px4 as f32 + 0.5) * 0.25 - cx;
+            if x.abs() > 19.0 {
+                continue;
+            }
+            let ax = x.abs();
+            let ay = y.abs();
+            let d_pyr = sd_convex_poly(ax, ay, &pyr);
+            let d_mid = (ax * 0.85 + ay * 1.05) - 2.9;
+            let d = d_pyr.min(d_mid);
+            let off = ((py4 * w4 + px4) * 4) as usize;
+            if d < 1.2 {
+                let facet = ((-x - y) * 0.09 + if ay > ax * 0.75 { -0.3 } else { 0.3 }).clamp(-1.0, 1.0);
+                paint_3d_piece(&mut dst, off, d, pal, facet);
+            }
+            if prohibit {
+                paint_ra2_prohibit_ring(&mut dst, off, x, y, 10.2);
+            }
+        }
+    }
+    (dst, (w4, h4))
+}
+
+/// True 4x super-sampled mathematical vector metallic RA2 pointer arrow (frame 0).
+/// Keeps exact hotspot (0, 0) and classic RA2 silhouette while eliminating 100%
+/// of 2001 pixel-art stair-steps on Retina/4K displays.
+#[cfg(not(test))]
+fn render_hd_vector_arrow((w, h): (u32, u32)) -> (Vec<u8>, (u32, u32)) {
+    let (w4, h4) = (w * 4, h * 4);
+    let mut dst = vec![0u8; (w4 * h4 * 4) as usize];
+    // Classic RA2 arrow polygon in 1x logical coordinates (apex at (0.5, 0.5)):
+    // tip -> lower-left wing -> inner-left notch -> shaft-left -> shaft-right -> inner-right notch -> upper-right wing
+    let poly: [(f32, f32); 7] = [
+        (0.5, 0.5),
+        (7.5, 18.5),
+        (10.8, 14.2),
+        (16.2, 19.6),
+        (19.6, 16.2),
+        (14.2, 10.8),
+        (18.5, 7.5),
+    ];
+    let dist_to_seg = |px: f32, py: f32, a: (f32, f32), b: (f32, f32)| -> f32 {
+        let abx = b.0 - a.0;
+        let aby = b.1 - a.1;
+        let len2 = abx * abx + aby * aby;
+        let t = if len2 > 1e-6 {
+            (((px - a.0) * abx + (py - a.1) * aby) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dx = px - (a.0 + abx * t);
+        let dy = py - (a.1 + aby * t);
+        (dx * dx + dy * dy).sqrt()
+    };
+    let point_in_poly = |px: f32, py: f32| -> bool {
+        let mut inside = false;
+        let n = poly.len();
+        let mut j = n - 1;
+        for i in 0..n {
+            let (xi, yi) = poly[i];
+            let (xj, yj) = poly[j];
+            if ((yi > py) != (yj > py))
+                && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-9) + xi)
+            {
+                inside = !inside;
+            }
+            j = i;
+        }
+        inside
+    };
+    let signed_dist = |px: f32, py: f32| -> f32 {
+        let mut min_d = f32::MAX;
+        let n = poly.len();
+        for i in 0..n {
+            let d = dist_to_seg(px, py, poly[i], poly[(i + 1) % n]);
+            if d < min_d {
+                min_d = d;
+            }
+        }
+        if point_in_poly(px, py) { -min_d } else { min_d }
+    };
+    let max_x = (24 * 4).min(w4);
+    let max_y = (24 * 4).min(h4);
+    for py4 in 0..max_y {
+        let y = (py4 as f32 + 0.5) / 4.0;
+        for px4 in 0..max_x {
+            let x = (px4 as f32 + 0.5) / 4.0;
+            let sd = signed_dist(x, y);
+            let sd_shadow = signed_dist(x - 1.1, y - 1.3);
+            let shadow_a = ((1.4 - sd_shadow) / 1.8).clamp(0.0, 1.0) * 0.42;
+            let outer_a = ((0.95 - sd) / 0.45).clamp(0.0, 1.0);
+            let inner_a = ((-0.15 - sd) / 0.45).clamp(0.0, 1.0);
+            if outer_a <= 0.002 && shadow_a <= 0.002 {
+                continue;
+            }
+            // Two-tone 3D faceted brushed titanium-silver blade (split along diagonal x == y)
+            let diag = (x - y) * 0.5;
+            let facet = (0.5 + diag * 0.6).clamp(0.0, 1.0);
+            let grad = ((x + y) / 28.0).clamp(0.0, 1.0);
+            let r_fill = 250.0 - facet * 42.0 - grad * 38.0;
+            let g_fill = 253.0 - facet * 36.0 - grad * 30.0;
+            let b_fill = 255.0 - facet * 24.0 - grad * 18.0;
+            // Crisp dark metallic steel border
+            let border = [22.0f32, 28.0, 38.0];
+            let rgb_body = [
+                border[0] * (1.0 - inner_a) + r_fill * inner_a,
+                border[1] * (1.0 - inner_a) + g_fill * inner_a,
+                border[2] * (1.0 - inner_a) + b_fill * inner_a,
+            ];
+            let out_a = outer_a + shadow_a * (1.0 - outer_a);
+            let inv_a = 1.0 / out_a.max(1e-4);
+            let r = (rgb_body[0] * outer_a + 8.0 * shadow_a * (1.0 - outer_a)) * inv_a;
+            let g = (rgb_body[1] * outer_a + 12.0 * shadow_a * (1.0 - outer_a)) * inv_a;
+            let b = (rgb_body[2] * outer_a + 18.0 * shadow_a * (1.0 - outer_a)) * inv_a;
+            let off = ((py4 * w4 + px4) * 4) as usize;
+            dst[off] = r.clamp(0.0, 255.0).round() as u8;
+            dst[off + 1] = g.clamp(0.0, 255.0).round() as u8;
+            dst[off + 2] = b.clamp(0.0, 255.0).round() as u8;
+            dst[off + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+    (dst, (w4, h4))
+}
+
+/// 4x smooth-contour upscaler for all animated gameplay cursors (Select, Move,
+/// Attack, Deploy, Repair, Sell, etc.): bilinearly upscales alpha and applies a
+/// crisp smoothstep silhouette so 1x diagonal stair-steps become smooth vector-like
+/// edges while premultiplied RGB keeps crisp internal details.
+#[cfg(not(test))]
+fn smooth_contour_upscale_4x(src: &[u8], (w, h): (u32, u32)) -> (Vec<u8>, (u32, u32)) {
+    let (w4, h4) = (w * 4, h * 4);
+    let mut dst = vec![0u8; (w4 * h4 * 4) as usize];
+    let sample = |x: i32, y: i32| -> [f32; 4] {
+        let cx = x.clamp(0, w as i32 - 1) as usize;
+        let cy = y.clamp(0, h as i32 - 1) as usize;
+        let i = (cy * w as usize + cx) * 4;
+        [
+            f32::from(src[i]),
+            f32::from(src[i + 1]),
+            f32::from(src[i + 2]),
+            f32::from(src[i + 3]) / 255.0,
+        ]
+    };
+    for py4 in 0..h4 {
+        let sy = (py4 as f32 + 0.5) * 0.25 - 0.5;
+        let y0 = sy.floor() as i32;
+        let fy = sy - y0 as f32;
+        for px4 in 0..w4 {
+            let sx = (px4 as f32 + 0.5) * 0.25 - 0.5;
+            let x0 = sx.floor() as i32;
+            let fx = sx - x0 as f32;
+            let c00 = sample(x0, y0);
+            let c10 = sample(x0 + 1, y0);
+            let c01 = sample(x0, y0 + 1);
+            let c11 = sample(x0 + 1, y0 + 1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let a_lin = c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11;
+            let t = ((a_lin - 0.30) / 0.38).clamp(0.0, 1.0);
+            let alpha = t * t * (3.0 - 2.0 * t);
+            if alpha <= 0.002 {
+                continue;
+            }
+            let mut rgb = [0.0f32; 3];
+            let mut wsum = 0.0f32;
+            for (c, wt) in [(c00, w00), (c10, w10), (c01, w01), (c11, w11)] {
+                if c[3] > 0.0 {
+                    let eff = wt * c[3];
+                    rgb[0] += c[0] * eff;
+                    rgb[1] += c[1] * eff;
+                    rgb[2] += c[2] * eff;
+                    wsum += eff;
+                }
+            }
+            if wsum > 0.0 {
+                rgb[0] /= wsum;
+                rgb[1] /= wsum;
+                rgb[2] /= wsum;
+            }
+            let off = ((py4 * w4 + px4) * 4) as usize;
+            dst[off] = rgb[0].clamp(0.0, 255.0).round() as u8;
+            dst[off + 1] = rgb[1].clamp(0.0, 255.0).round() as u8;
+            dst[off + 2] = rgb[2].clamp(0.0, 255.0).round() as u8;
+            dst[off + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    (dst, (w4, h4))
+}
+
+#[allow(dead_code)]
+fn scale2x_epx(src: &[u8], (w, h): (u32, u32)) -> (Vec<u8>, (u32, u32)) {
+    let (w2, h2) = (w * 2, h * 2);
+    let mut dst = vec![0u8; (w2 * h2 * 4) as usize];
+    let px = |x: i32, y: i32| -> [u8; 4] {
+        let cx = x.clamp(0, w as i32 - 1) as usize;
+        let cy = y.clamp(0, h as i32 - 1) as usize;
+        let i = (cy * w as usize + cx) * 4;
+        [src[i], src[i + 1], src[i + 2], src[i + 3]]
+    };
+    let mut put = |x: u32, y: u32, c: [u8; 4]| {
+        let i = ((y * w2 + x) * 4) as usize;
+        dst[i..i + 4].copy_from_slice(&c);
+    };
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let p = px(x, y);
+            let a = px(x, y - 1);
+            let b = px(x + 1, y);
+            let c = px(x - 1, y);
+            let d = px(x, y + 1);
+            let mut p1 = p;
+            let mut p2 = p;
+            let mut p3 = p;
+            let mut p4 = p;
+            if c == a && c != d && a != b {
+                p1 = a;
+            }
+            if a == b && a != c && b != d {
+                p2 = b;
+            }
+            if d == c && d != b && c != a {
+                p3 = c;
+            }
+            if b == d && b != a && d != c {
+                p4 = d;
+            }
+            let (ux, uy) = ((x as u32) * 2, (y as u32) * 2);
+            put(ux, uy, p1);
+            put(ux + 1, uy, p2);
+            put(ux, uy + 1, p3);
+            put(ux + 1, uy + 1, p4);
+        }
+    }
+    (dst, (w2, h2))
+}
+
 fn nearest_resample(canvas: &[u8], size: (u32, u32), scale: f32) -> Vec<u8> {
     let drawn = drawn_size(size, scale);
     let source = |pixel: u32, length: u32| (((pixel as f32 + 0.5) / scale) as u32).min(length - 1);

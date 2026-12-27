@@ -659,6 +659,52 @@ fn voxel_byte(in: VertexOutput) -> u32 {
     return voxel_byte_at(in.atlas_uv);
 }
 
+// Smooth morphological-closing + bilinear shadow filter for zoomed-in voxel
+// ground shadows (FX_SHADOW). The native PointList shadow stencil (756860)
+// leaves 1px pinholes inside the shadow and isolated 1px scatter dots outside
+// the hull; at 2x-4x zoom over bright snow/grass those dots look like floating
+// pixel pepper. Computing 3x3 local coverage at the 2x2 bilinear texel corners
+// eliminates isolated 1px dots (1/9 < 0.30 -> 0), fills 1px pinholes (8/9 -> 1),
+// and produces a smooth, grounded anti-aliased contact shadow.
+fn voxel_shadow_cell_cov(tc: vec2i, r_min: vec2i, r_max: vec2i) -> f32 {
+    var acc: f32 = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let p = tc + vec2i(dx, dy);
+            if (p.x >= r_min.x && p.x <= r_max.x && p.y >= r_min.y && p.y <= r_max.y) {
+                if (textureLoad(atlas, p, 0).r != 0u) {
+                    acc = acc + 1.0;
+                }
+            }
+        }
+    }
+    return acc / 9.0;
+}
+
+fn sample_shadow_cov_at(pos: vec2f, r_min: vec2i, r_max: vec2i) -> f32 {
+    let base = vec2i(floor(pos));
+    let f = clamp(pos - vec2f(base), vec2f(0.0), vec2f(1.0));
+    let c00 = voxel_shadow_cell_cov(base, r_min, r_max);
+    let c10 = voxel_shadow_cell_cov(base + vec2i(1, 0), r_min, r_max);
+    let c01 = voxel_shadow_cell_cov(base + vec2i(0, 1), r_min, r_max);
+    let c11 = voxel_shadow_cell_cov(base + vec2i(1, 1), r_min, r_max);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
+fn smooth_voxel_shadow_coverage(in: VertexOutput) -> f32 {
+    let atlas_size: vec2f = vec2f(textureDimensions(atlas));
+    let r_min = vec2i(floor(in.source_rect.xy * atlas_size));
+    let r_max = max(r_min, vec2i(ceil((in.source_rect.xy + in.source_rect.zw) * atlas_size)) - vec2i(1, 1));
+    let pos = in.atlas_uv * atlas_size - vec2f(0.5, 0.5);
+    // Tuck the ground shadow 1.5 texels back toward top-left (under the treads)
+    // so narrow/high-clearance tanks (like the Allied Grizzly Tank) sit flush on
+    // their shadow with zero white gap on bright snow.
+    let cov0 = sample_shadow_cov_at(pos, r_min, r_max);
+    let cov1 = sample_shadow_cov_at(pos + vec2f(1.5, 1.0), r_min, r_max);
+    let cov = max(cov0, cov1);
+    return smoothstep(0.18, 0.58, cov);
+}
+
 // The Z-read pipeline. A candidate above 65535 never draws and a negative
 // one always does (signed compare; zsprite_shader.wgsl `fs_main`), here
 // tested as 0. merge_passes replays an opaque body that can reach either
@@ -672,6 +718,20 @@ fn fs_main(in: VertexOutput) -> FragOutput {
     // depth stays anchored at the waterline.
     if ((in.fx_flags & 128u) != 0u && in.world_pos.y >= in.sinking_row) {
         discard;
+    }
+    if ((in.fx_flags & 64u) != 0u && camera.zoom > 1.0) {
+        let cov = smooth_voxel_shadow_coverage(in);
+        if (cov <= 0.002) {
+            discard;
+        }
+        let z = native_candidate(in);
+        if (z > 65535) {
+            discard;
+        }
+        var out: FragOutput;
+        out.depth = stored_native_depth(max(z, 0));
+        out.color = vec4f(0.0, 0.0, 0.0, 0.65 * cov * in.alpha);
+        return out;
     }
     let byte = voxel_byte(in);
     // Color 0 = transparent (matches gamemd visibility-map invariant).
@@ -691,6 +751,16 @@ fn fs_unread(in: VertexOutput) -> FragOutput {
     let span_xy = voxel_uv_span(in.atlas_uv);
     if ((in.fx_flags & 128u) != 0u && in.world_pos.y >= in.sinking_row) {
         discard;
+    }
+    if ((in.fx_flags & 64u) != 0u && camera.zoom > 1.0) {
+        let cov = smooth_voxel_shadow_coverage(in);
+        if (cov <= 0.002) {
+            discard;
+        }
+        var out: FragOutput;
+        out.depth = stored_native_depth(native_candidate(in));
+        out.color = vec4f(0.0, 0.0, 0.0, 0.65 * cov * in.alpha);
+        return out;
     }
     let byte = voxel_byte(in);
     if (byte == 0u) {
@@ -790,6 +860,16 @@ fn fs_visible_group(in: VertexOutput) -> FragOutput {
     // in order, including shadows on empty terrain.
     if (select(last != in.source_palette, last > in.source_palette, shadow)) {
         discard;
+    }
+    if (shadow && camera.zoom > 1.0) {
+        let cov = smooth_voxel_shadow_coverage(in);
+        if (cov <= 0.002) { discard; }
+        let z = native_candidate(in);
+        if (z > 65535) { discard; }
+        var out: FragOutput;
+        out.depth = stored_native_depth(max(z, 0));
+        out.color = vec4f(0.0, 0.0, 0.0, 0.65 * cov * in.alpha);
+        return out;
     }
     let byte = voxel_byte(in);
     if (byte == 0u) { discard; }

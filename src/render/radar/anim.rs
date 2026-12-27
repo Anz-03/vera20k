@@ -528,6 +528,19 @@ fn picture_quad(position: [f32; 2], size: [f32; 2]) -> SpriteInstance {
 /// The GPU side of the one retained radar presentation owner: the housing
 /// frames, the surface its paints are replayed into, and the copy of that
 /// surface the sidebar draws.
+fn radar_frame_scale(frames: &[Vec<u8>], width: u32, height: u32) -> u32 {
+    let Some(first) = frames.first() else {
+        return 1;
+    };
+    if first.len() == (width * 4 * height * 4 * 4) as usize {
+        4
+    } else if first.len() == (width * 2 * height * 2 * 4) as usize {
+        2
+    } else {
+        1
+    }
+}
+
 pub struct RadarAnimState {
     presentation: RadarPresentation,
     frames: Vec<BatchTexture>,
@@ -555,11 +568,13 @@ impl RadarAnimState {
         width: u32,
         height: u32,
     ) -> Option<Self> {
-        let presentation = RadarPresentation::new(&frames_rgba, width, height)?;
-        let (surface, displayed, depth) = housing_targets(device, batch, width, height);
+        let scale = radar_frame_scale(&frames_rgba, width, height);
+        let (tex_w, tex_h) = (width * scale, height * scale);
+        let presentation = RadarPresentation::new(&frames_rgba, tex_w, tex_h)?;
+        let (surface, displayed, depth) = housing_targets(device, batch, tex_w, tex_h);
         Some(Self {
             presentation,
-            frames: frame_textures(device, queue, batch, &frames_rgba, width, height),
+            frames: frame_textures(device, queue, batch, &frames_rgba, tex_w, tex_h),
             surface,
             displayed,
             depth,
@@ -580,13 +595,16 @@ impl RadarAnimState {
         width: u32,
         height: u32,
     ) -> bool {
-        if !self.presentation.replace_frames(&frames, width, height) {
+        let scale = radar_frame_scale(&frames, width, height);
+        let (tex_w, tex_h) = (width * scale, height * scale);
+        if !self.presentation.replace_frames(&frames, tex_w, tex_h) {
             return false;
         }
-        self.frames = frame_textures(device, queue, batch, &frames, width, height);
-        if [width, height] != [self.width, self.height] {
+        self.frames = frame_textures(device, queue, batch, &frames, tex_w, tex_h);
+        let cur = self.surface.view.texture().size();
+        if [width, height] != [self.width, self.height] || [tex_w, tex_h] != [cur.width, cur.height] {
             (self.surface, self.displayed, self.depth) =
-                housing_targets(device, batch, width, height);
+                housing_targets(device, batch, tex_w, tex_h);
             self.width = width;
             self.height = height;
         }
@@ -795,12 +813,13 @@ impl RadarAnimState {
         while let Some(segment) = segments.next() {
             self.encode_segment(batch, encoder, segment);
             if segments.peek().is_some() {
+                let copy_size = self.surface.view.texture().size();
                 encoder.copy_texture_to_texture(
                     self.surface.view.texture().as_image_copy(),
                     self.displayed.view.texture().as_image_copy(),
                     wgpu::Extent3d {
-                        width: self.width,
-                        height: self.height,
+                        width: copy_size.width,
+                        height: copy_size.height,
                         depth_or_array_layers: 1,
                     },
                 );

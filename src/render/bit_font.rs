@@ -388,6 +388,12 @@ impl BitFont {
         if self.cells_only {
             return true;
         }
+        // When an HD art pack is loaded, render credits, queue counts, timers,
+        // and HUD labels through the crisp HiDPI vector outline font instead of
+        // the pixelated 1x GAME.FNT bitmap.
+        if cfg!(not(test)) && super::hd_art::pack_available() {
+            return false;
+        }
         !self.uses_noto()
             && self.fit.get() == Fit::NONE
             && !self.glyphs.is_empty()

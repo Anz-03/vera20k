@@ -260,10 +260,10 @@ pub fn build_atlas(
         (width as u64 * height as u64) as f64 / 1024.0,
     );
 
-    let ground =
+    let mut ground =
         crate::render::hd_ground::HdGround::new(device, &base_rgba, [width, height], &pictures);
     // The HD twin hashes unmodified 1x tile bytes (`hd_terrain::RgbaTwin`).
-    let hd = preserve_hd_headroom
+    let mut hd = preserve_hd_headroom
         .then(|| {
             crate::render::hd_terrain::RgbaTwin::new(
                 "tile atlas",
@@ -276,6 +276,19 @@ pub fn build_atlas(
             )
         })
         .flatten();
+
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    {
+        if let Some(g) = ground.as_mut() {
+            g.preload_sync(device, queue, batch);
+        }
+        if let Some(twin) = hd.as_mut() {
+            let depth = &depth_texture_view;
+            twin.preload_sync(device, queue, |view| {
+                batch.create_zdepth_hd_bind_group(device, view, depth)
+            });
+        }
+    }
 
     TileAtlas {
         texture,

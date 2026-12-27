@@ -30,6 +30,38 @@ fn edit_z(world_y: f32, top_height: vec2f, z_adjust: f32, z_gradient: u32, view_
         height, i32(round(z_adjust)), row);
 }
 
+fn shp_shadow_sample_cov(pos: vec2f, r_min: vec2i, r_max: vec2i) -> f32 {
+    let base = vec2i(floor(pos));
+    let f = clamp(pos - vec2f(base), vec2f(0.0), vec2f(1.0));
+    let p00 = clamp(base, r_min, r_max);
+    let p10 = clamp(base + vec2i(1, 0), r_min, r_max);
+    let p01 = clamp(base + vec2i(0, 1), r_min, r_max);
+    let p11 = clamp(base + vec2i(1, 1), r_min, r_max);
+    let s00 = select(0.0, 1.0, textureLoad(source_indices, p00, 0).r != 0u);
+    let s10 = select(0.0, 1.0, textureLoad(source_indices, p10, 0).r != 0u);
+    let s01 = select(0.0, 1.0, textureLoad(source_indices, p01, 0).r != 0u);
+    let s11 = select(0.0, 1.0, textureLoad(source_indices, p11, 0).r != 0u);
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+fn shp_shadow_smooth_cov(uv: vec2f, source_rect: vec4f) -> f32 {
+    let dims = vec2f(textureDimensions(source_indices));
+    let r_min = vec2i(floor(source_rect.xy * dims));
+    let r_max = max(r_min, vec2i(ceil((source_rect.xy + source_rect.zw) * dims)) - vec2i(1, 1));
+    let pos = uv * dims - vec2f(0.5, 0.5);
+    let cov0 = shp_shadow_sample_cov(pos, r_min, r_max);
+    // Tuck shadow 1.5 texels toward the building base (+x, -y in shadow coords
+    // pulls the shadow down-left under the building wall, closing the white seam
+    // between HD building silhouettes and 1x shadow frames; Z-test prevents
+    // any bleed over the building body).
+    let cov1 = shp_shadow_sample_cov(pos + vec2f(1.5, -1.0), r_min, r_max);
+    return max(cov0, cov1);
+}
+
+fn shp_shadow_smooth_hit(uv: vec2f, source_rect: vec4f) -> bool {
+    return shp_shadow_smooth_cov(uv, source_rect) >= 0.22;
+}
+
 fn own_pixel(input: VertexOutput, shadow: bool) -> AdmittedPixel {
     var index = textureLoad(source_indices, source_texel(input.uv), 0).r;
     // An HD twin's picture is cut out where it covers half a pixel, with no
@@ -39,6 +71,11 @@ fn own_pixel(input: VertexOutput, shadow: bool) -> AdmittedPixel {
     // here makes optimizing FXC stop with an internal error (terrain_depth.wgsl).
     if source_cover() {
         index = select(0u, max(index, 1u), cover_texel(input.uv, shadow).a >= 0.5);
+    } else if shadow && camera.zoom > 1.0 {
+        // Bilinearly reconstruct isometric building shadow diagonals at >1x zoom
+        // so 1x shadow stencils become crisp 1-screen-pixel diagonals instead of
+        // blocky 2x/4x stair-steps.
+        index = select(0u, 1u, shp_shadow_smooth_hit(input.uv, input.source_rect));
     }
     // Native compressed zero runs advance both destinations without touching
     // either one. The source index owns this stencil, including black colors.
@@ -177,8 +214,16 @@ fn terrain_pixel(input: VertexOutput, shadow: bool) -> TerrainOutput {
             word = smooth_packed_word(color.rgb, edit.light, pixel.index,
                 tactical_a_at(input.position.xy), input.position.xy, true);
         }
-        for (var i = 0u; i <= state.halves; i++) { word = half_word(word); }
-        output.color = vec4f(word_linear(word), 1.0);
+        if camera.zoom > 1.0 {
+            var w_base = word;
+            for (var i = 0u; i < state.halves; i++) { w_base = half_word(w_base); }
+            let cov = shp_shadow_smooth_cov(input.uv, input.source_rect);
+            let aa = smoothstep(0.22, 0.72, cov);
+            output.color = vec4f(mix(word_linear(w_base), word_linear(half_word(w_base)), aa), 1.0);
+        } else {
+            for (var i = 0u; i <= state.halves; i++) { word = half_word(word); }
+            output.color = vec4f(word_linear(word), 1.0);
+        }
     } else {
         output.color = vec4f(body_color(input, admitted.index), 1.0);
     }

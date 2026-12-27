@@ -41,6 +41,9 @@ struct Store {
     @builtin(position) position: vec4f,
     @location(0) @interpolate(flat) word: u32,
     @location(1) @interpolate(flat) gate: u32,
+    @location(2) @interpolate(flat) seg_a: vec2f,
+    @location(3) @interpolate(flat) seg_b: vec2f,
+    @location(4) @interpolate(flat) is_line: u32,
 };
 
 const STROKE_BACKWARDS: u32 = 1048576u; // 1 << 20
@@ -117,6 +120,9 @@ fn vs_stroke(@builtin(vertex_index) index: u32, piece: Piece) -> Store {
     var out: Store;
     out.word = piece.word;
     out.gate = (piece.style >> 21u) & 3u;
+    out.seg_a = vec2f(0.0);
+    out.seg_b = vec2f(0.0);
+    out.is_line = 0u;
     // A pixel past the stroke's end, or one its pattern leaves unlit, goes
     // off the target.
     out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
@@ -138,7 +144,54 @@ fn vs_stroke_block(@builtin(vertex_index) index: u32, piece: Piece) -> Store {
     var out: Store;
     out.word = piece.word;
     out.gate = (piece.style >> 21u) & 3u;
+    out.seg_a = vec2f(0.0);
+    out.seg_b = vec2f(0.0);
+    out.is_line = 0u;
     out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
+    let is_rect = (piece.style & STROKE_RECT) != 0u;
+    let has_span = piece.a.x != piece.b.x || piece.a.y != piece.b.y;
+    let is_solid = (piece.style & 0xFFFFu) == 0xFFFFu;
+    // For solid tactical lines at >1x zoom (move/attack lines, build-radius
+    // diamonds, etc.), emit EXACTLY ONE oriented anti-aliased SDF quad per
+    // line segment (first chunk, first 6 vertices only). Drawing one quad per
+    // walked Bresenham pixel caused 3-5x overlapping alpha accumulation along
+    // the edges and recreated Bresenham stair-steps.
+    if camera.zoom >= LIGHT_ZOOM_EXACT_MIN && !is_rect && has_span && is_solid && camera.zoom > 1.05 {
+        if piece.first != 0u || index >= 6u {
+            return out;
+        }
+        let seg_a = world_block_corner(vec2f(piece.a) - camera.camera_pos + vec2f(0.5));
+        let seg_b = world_block_corner(vec2f(piece.b) - camera.camera_pos + vec2f(0.5));
+        let delta = seg_b - seg_a;
+        let len = length(delta);
+        if len < 1e-4 {
+            return out;
+        }
+        let dir = delta / len;
+        let perp = vec2f(-dir.y, dir.x);
+        let half_w = max(0.85, camera.zoom * 0.40);
+        let pad = half_w + 1.5;
+        let corner_index = index % 6u;
+        var along = 0.0;
+        var side = -1.0;
+        if corner_index == 1u || corner_index == 4u {
+            along = 1.0;
+            side = -1.0;
+        } else if corner_index == 2u || corner_index == 3u {
+            along = 0.0;
+            side = 1.0;
+        } else if corner_index == 5u {
+            along = 1.0;
+            side = 1.0;
+        }
+        let base_p = mix(seg_a - dir * pad, seg_b + dir * pad, along);
+        let screen_pos = base_p + perp * (side * pad);
+        out.seg_a = seg_a;
+        out.seg_b = seg_b;
+        out.is_line = 1u;
+        out.position = target_clip(screen_pos);
+        return out;
+    }
     let walked = walked_pixel(piece, piece.first + index / 6u);
     if !walked.lit {
         return out;
@@ -169,6 +222,16 @@ fn vs_stroke_block(@builtin(vertex_index) index: u32, piece: Piece) -> Store {
     return out;
 }
 
+fn dist_to_segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let ab = b - a;
+    let len2 = dot(ab, ab);
+    if len2 < 1e-4 {
+        return length(p - a);
+    }
+    let t = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
+    return length(p - (a + ab * t));
+}
+
 // The gate keeps a pixel where the live A is nonzero (1) or zero (2); the
 // store is the word as the retail surface presents it. `tactical_a_at`
 // divides by the zoom, so a block's fragments all test its world pixel's A.
@@ -177,6 +240,15 @@ fn fs_stroke(input: Store) -> @location(0) vec4f {
     let a = tactical_a_at(input.position.xy);
     if (input.gate == 1u && a == 0u) || (input.gate == 2u && a != 0u) {
         discard;
+    }
+    if input.is_line != 0u {
+        let dist = dist_to_segment(input.position.xy, input.seg_a, input.seg_b);
+        let half_w = max(0.85, camera.zoom * 0.40);
+        let aa = smoothstep(half_w + 0.75, half_w - 0.55, dist);
+        if aa <= 0.005 {
+            discard;
+        }
+        return vec4f(retail_linear(input.word), aa);
     }
     return vec4f(retail_linear(input.word), 1.0);
 }

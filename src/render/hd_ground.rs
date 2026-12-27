@@ -682,6 +682,34 @@ impl HdGround {
         super::hd_art::pack_subdir("ground")
     }
 
+    /// Synchronously load the ground materials during match loading so the very
+    /// first gameplay frame renders in full HD with zero 1x->HD pop-in.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn preload_sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        batch: &super::batch::BatchRenderer,
+    ) {
+        if let Stage::Waiting(tiles) = &mut self.stage {
+            let tiles = std::mem::take(tiles);
+            let started = Self::start(device, queue, batch, self.page, tiles);
+            if let Stage::Loading(finished) = started {
+                self.stage = match finished.recv() {
+                    Ok(Some(ready)) => {
+                        self.generation += 1;
+                        self.step = u64::MAX;
+                        self.wet.store(true, Ordering::Relaxed);
+                        Stage::Ready(Box::new(ready))
+                    }
+                    _ => Stage::Nothing,
+                };
+            } else {
+                self.stage = started;
+            }
+        }
+    }
+
     /// Whether this frame's ground draws from the materials (`on`: HD art is
     /// on), once a frame before it draws: starts the loading, takes what it
     /// made, and moves the water on.

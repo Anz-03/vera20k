@@ -774,16 +774,18 @@ pub fn render_shell_frame(
         .collect(),
         ShellFrameCursor::Hidden => Vec::new(),
     };
+    let mut active_side_atlas = None;
     let background_texture = match art {
-        ShellFrameArt::Sidebar => Some(
-            &crate::app::presentation::sidebar_render::current_sidebar_chrome_parts(
+        ShellFrameArt::Sidebar => {
+            let atlas = crate::app::presentation::sidebar_render::current_sidebar_chrome_parts(
                 sim_runtime,
                 match_presentation,
                 rules,
             )
-            .expect("active side art")
-            .texture,
-        ),
+            .expect("active side art");
+            active_side_atlas = Some(atlas);
+            Some(&atlas.texture)
+        }
         ShellFrameArt::Launcher => {
             Some(&shell_art.skirmish_chrome().expect("launcher art").texture)
         }
@@ -791,24 +793,54 @@ pub fn render_shell_frame(
     };
     let control_atlas = shell_art.skirmish_chrome();
     let InGameShellFrame {
-        art: instances,
+        art: mut instances,
         controls,
         texts,
         label,
     } = frame;
+    let background_texture = if let Some(atlas) = active_side_atlas {
+        if atlas.retarget_to_smooth(&mut instances) {
+            atlas.smooth_texture().or(background_texture)
+        } else {
+            background_texture
+        }
+    } else {
+        background_texture
+    };
     let batch = &renderer.batch_renderer;
+    let hd_direct_raster = window_raster.filter(|_| {
+        matches!(art, ShellFrameArt::Sidebar | ShellFrameArt::Launcher)
+            && renderer.match_zoom_pass(screen_state).is_some()
+            && overlay.zoom.is_none()
+            && overlay.wide_score.is_none()
+            && overlay.score_backdrop.is_none()
+            && overlay.wide_background.is_none()
+    });
     let gpu = &renderer.gpu;
     // The frame dispatcher records this instead of the battlefield, so this
     // shared camera upload cannot alter previously recorded world commands.
-    batch.update_camera(
-        gpu,
-        width as f32,
-        height as f32,
-        0.0,
-        0.0,
-        1.0,
-        crate::render::batch::DepthAxis::NONE,
-    );
+    if let Some(raster) = hd_direct_raster {
+        let (dst_w, dst_h) = (gpu.config().width as f32, gpu.config().height as f32);
+        batch.update_camera(
+            gpu,
+            dst_w,
+            dst_h,
+            -raster.origin[0] / raster.scale,
+            -raster.origin[1] / raster.scale,
+            raster.scale,
+            crate::render::batch::DepthAxis::NONE,
+        );
+    } else {
+        batch.update_camera(
+            gpu,
+            width as f32,
+            height as f32,
+            0.0,
+            0.0,
+            1.0,
+            crate::render::batch::DepthAxis::NONE,
+        );
+    }
     let screen = RectPx::new(0, 0, width as i32, height as i32);
     let wide_score = overlay.wide_score.and_then(|(page, place)| {
         let pictures = &control_atlas?.wide_pictures;
@@ -906,7 +938,11 @@ pub fn render_shell_frame(
         .and_then(|s| s.frames.first())
         .map(|f| &f.texture);
     let source = renderer.shell_surface_presenter.source_render_view();
-    let shell_surface = sidebar_frame.and(renderer.in_game_shell_surface.as_ref());
+    let shell_surface = if hd_direct_raster.is_some() {
+        None
+    } else {
+        sidebar_frame.and(renderer.in_game_shell_surface.as_ref())
+    };
     let (color, depth) = match shell_surface {
         Some(surface) => (surface.color_view(), surface.depth_view()),
         None => (&source, renderer.depth_target.surface_view()),
@@ -918,7 +954,12 @@ pub fn render_shell_frame(
     let mut pass = begin_shell_pass(encoder, label, color, depth, color_load, CLEAR_DEPTH);
     // Both targets are at least frame-sized (the presenter's is the
     // window's); the frame is their top-left corner.
-    pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+    let (pass_w, pass_h) = if hd_direct_raster.is_some() {
+        (gpu.config().width, gpu.config().height)
+    } else {
+        (width, height)
+    };
+    pass.set_viewport(0.0, 0.0, pass_w as f32, pass_h as f32, 0.0, 1.0);
     if let Some((background, (buffer, count))) = &wide_background {
         batch.draw_with_buffer_passthrough(
             &mut pass,
@@ -963,7 +1004,7 @@ pub fn render_shell_frame(
             (shell_width, shell_height),
         );
     }
-    pass.set_scissor_rect(0, 0, shell_width, shell_height);
+    pass.set_scissor_rect(0, 0, pass_w.min(if hd_direct_raster.is_some() { pass_w } else { shell_width }), pass_h.min(if hd_direct_raster.is_some() { pass_h } else { shell_height }));
     if let (Some((buffer, count)), Some(atlas), None) =
         (&overlay_buffer, control_atlas, window_raster)
     {
@@ -986,7 +1027,7 @@ pub fn render_shell_frame(
         );
     }
     if let (Some(buffers), Some(atlas)) = (&zoom_buffers, control_atlas) {
-        pass.set_scissor_rect(0, 0, shell_width, shell_height);
+        pass.set_scissor_rect(0, 0, pass_w.min(if hd_direct_raster.is_some() { pass_w } else { shell_width }), pass_h.min(if hd_direct_raster.is_some() { pass_h } else { shell_height }));
         super::preview::draw_zoom(&mut pass, renderer, shell_art.map_preview(), atlas, buffers);
     }
     drop(pass);
@@ -1003,12 +1044,17 @@ pub fn render_shell_frame(
         surface.draw(&mut pass, None, [0, 0, width, height]);
     }
     let presenter = &renderer.shell_surface_presenter;
+    let present_size = if hd_direct_raster.is_some() {
+        (gpu.config().width, gpu.config().height)
+    } else {
+        (width, height)
+    };
     if matches!(art, ShellFrameArt::Sidebar | ShellFrameArt::Launcher) {
         presenter.stage_cursor_free_composition(
             &renderer.retail_screenshot_frame_cache,
             gpu.device(),
             encoder,
-            (width, height),
+            present_size,
         );
     }
     if let (Some((buffer, count)), Some(texture), None) =
@@ -1022,15 +1068,15 @@ pub fn render_shell_frame(
             wgpu::LoadOp::Load,
             wgpu::LoadOp::Load,
         );
-        pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0);
+        pass.set_viewport(0.0, 0.0, present_size.0 as f32, present_size.1 as f32, 0.0, 1.0);
         batch.draw_with_buffer_passthrough(&mut pass, texture, buffer, *count);
     }
     match renderer.match_zoom_pass(screen_state) {
-        Some(zoom) => {
+        Some(zoom) if hd_direct_raster.is_none() => {
             presenter.encode_present(encoder, zoom.color_texture());
             zoom.draw(encoder, &destination.create_view(&Default::default()));
         }
-        None => presenter.encode_present(encoder, destination),
+        _ => presenter.encode_present(encoder, destination),
     }
     if let Some(raster) = window_raster {
         let view = destination.create_view(&Default::default());

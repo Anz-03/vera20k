@@ -847,6 +847,16 @@ pub(super) fn build_world_instances(
         .filter(|parent| parent.is_building())
         .map(|parent| parent.parent.id)
         .collect();
+    let cam = renderer.batch_renderer.camera_uniform();
+    let prev_status_raster = renderer.bit_font.set_raster(if cam.zoom > 1.0 {
+        crate::render::bit_font::TextRaster {
+            scale: cam.zoom,
+            origin: cam.subpixel_offset,
+            camera: cam.camera_pos,
+        }
+    } else {
+        crate::render::bit_font::TextRaster::NATIVE
+    });
     let building_status_text = build_building_status_instances(
         platform,
         renderer,
@@ -861,6 +871,7 @@ pub(super) fn build_world_instances(
         settings,
         &building_body_opportunities,
     );
+    renderer.bit_font.set_raster(prev_status_raster);
     if let Some(rt) = match_state.sim_runtime.presentation() {
         display_order.apply_unit_motion(
             &mut planned_objects,

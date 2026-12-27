@@ -1457,6 +1457,9 @@ pub struct BatchRenderer {
     ui_camera_buffer: wgpu::Buffer,
     /// UI camera bind group — always zoom=1.0.
     ui_camera_bind_group: wgpu::BindGroup,
+    /// 1:1 target-pixel camera (camera_pos=[0,0], zoom=1.0) for HiDPI battlefield text.
+    pixel_camera_buffer: wgpu::Buffer,
+    pixel_camera_bind_group: wgpu::BindGroup,
     /// Neutral A, for the camera groups that sample no shroud.
     neutral_a: (wgpu::TextureView, wgpu::Buffer),
     /// Neutral 1×1 smooth lightmap (`enabled = 0.0`) for UI/surface cameras and
@@ -1749,6 +1752,27 @@ impl BatchRenderer {
             device,
             &camera_bind_group_layout,
             &ui_camera_buffer,
+            &neutral_a,
+            &neutral_a_uniform,
+            &neutral_smooth_light.view,
+            &neutral_smooth_light.sampler,
+            &neutral_smooth_light.uniform,
+            &voxel_depth,
+            &voxel_shapes,
+        );
+        let pixel_camera_buffer: wgpu::Buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Pixel Camera Uniform"),
+                contents: &crate::render::webgl::uniform_bytes(
+                    device,
+                    bytemuck::cast_slice(&[camera_uniform]),
+                ),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let pixel_camera_bind_group = camera_group(
+            device,
+            &camera_bind_group_layout,
+            &pixel_camera_buffer,
             &neutral_a,
             &neutral_a_uniform,
             &neutral_smooth_light.view,
@@ -2481,6 +2505,8 @@ impl BatchRenderer {
             bound_smooth_light: None,
             ui_camera_buffer,
             ui_camera_bind_group,
+            pixel_camera_buffer,
+            pixel_camera_bind_group,
             neutral_a: (neutral_a, neutral_a_uniform),
             neutral_smooth_light,
             surface_format,
@@ -3508,6 +3534,14 @@ impl BatchRenderer {
                 *held = camera;
             }
         }
+        let pixel_cam = CameraUniform {
+            screen_size: uniform.screen_size,
+            camera_pos: [0.0, 0.0],
+            zoom: 1.0,
+            subpixel_offset: [0.0, 0.0],
+            ..uniform
+        };
+        queue.write_buffer(&self.pixel_camera_buffer, 0, bytemuck::bytes_of(&pixel_cam));
         self.uploaded_camera.set(uploaded);
     }
 
@@ -3723,6 +3757,12 @@ impl BatchRenderer {
     /// pixels, scaled by the Options zoom in a match (`update_match_camera`).
     pub fn ui_camera_bind_group(&self) -> &wgpu::BindGroup {
         &self.ui_camera_bind_group
+    }
+
+    /// 1:1 target-pixel camera (camera_pos=[0,0], zoom=1.0, screen_size=target_size)
+    /// for HiDPI rasterized battlefield status text (`主要`, power, money).
+    pub fn pixel_camera_bind_group(&self) -> &wgpu::BindGroup {
+        &self.pixel_camera_bind_group
     }
 
     /// Access the overlay (no-depth) pipeline for manual draw calls.
@@ -4122,6 +4162,7 @@ impl BatchRenderer {
         count: u32,
         smooth: bool,
     ) {
+        let smooth = smooth || (cfg!(not(test)) && crate::render::hd_art::pack_available());
         if !smooth {
             self.draw_with_buffer_passthrough(render_pass, texture, buffer, count);
             return;

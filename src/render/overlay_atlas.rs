@@ -2188,7 +2188,7 @@ fn pack_overlay_sprites(
     };
     drop((mip_chain_rgba, source_indices));
     // The HD twin is made from the unmodified level-0 page (`hd_terrain::RgbaTwin`).
-    let hd = preserve_hd_headroom
+    let mut hd = preserve_hd_headroom
         .then(|| {
             crate::render::hd_terrain::RgbaTwin::new(
                 "overlay atlas",
@@ -2201,6 +2201,14 @@ fn pack_overlay_sprites(
             )
         })
         .flatten();
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    if let Some(twin) = hd.as_mut() {
+        let own_cover = twin.own_cover();
+        let indices = &texture.source_indices;
+        twin.preload_sync(device, queue, |view| {
+            batch.create_twin_binding(device, view, indices, own_cover)
+        });
+    }
     OverlayAtlas {
         texture,
         mip_levels,

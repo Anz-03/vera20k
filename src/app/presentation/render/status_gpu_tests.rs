@@ -766,6 +766,7 @@ fn native_building_status_labels(fixture: &'static str) {
                 Some(font.atlas()),
                 &labels.runs,
                 batch.surface_camera_bind_group(),
+                batch.surface_camera_bind_group(),
             );
             let reads = [
                 gpu.read(&mut encoder, &color),

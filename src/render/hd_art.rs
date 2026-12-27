@@ -35,9 +35,16 @@ use super::tile_atlas::TileAtlas;
 /// Native pixels per side of an SHP HD page at most; its twin is twice that.
 const SHP_PAGE: u32 = 2048;
 
-/// SHP HD pages at most: each holds a 2x twin of two levels (80 MiB at
-/// [`SHP_PAGE`]). Frames past them stay 1x.
-const MAX_SHP_PAGES: usize = 4;
+/// SHP HD pages at most: each holds a twin texture of at most 4096x4096
+/// (2x pages hold 2048x2048 native pixels, 4x pages hold 1024x1024 native
+/// pixels). Frames past them stay 1x.
+const MAX_SHP_PAGES: usize = 24;
+
+/// Native pixels per side of a 4x SHP HD page (its twin is 4x that: 4096x4096).
+const SHP_4X_PAGE: u32 = 1024;
+
+/// Accepted SHP HD art scales in preference order.
+const SHP_SCALES: &[u32] = &[4, 2];
 
 /// Pictures asked of the pack readers (`render::hd_loader`) and not yet
 /// back: a screen of new frames waits here instead of queueing every frame
@@ -46,7 +53,7 @@ const MAX_IN_FLIGHT: usize = 256;
 
 /// RGBA bytes of finished pictures put on the HD pages in one frame, so a
 /// burst of arrivals spreads over a few frames.
-const UPLOAD_BYTES_PER_FRAME: usize = 32 << 20;
+const UPLOAD_BYTES_PER_FRAME: usize = 64 << 20;
 
 /// Frames asked for that one frame looks at, at most; the rest are asked for
 /// again by the next frame's draws.
@@ -214,9 +221,14 @@ pub fn read_at_once() -> bool {
 }
 
 /// An HD twin texture of `size` texels (level 0): encoded colour
-/// premultiplied by coverage, [`TWIN_LEVELS`] levels, zeroed (no coverage)
-/// until written with [`write_twin`].
-pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::Texture {
+/// premultiplied by coverage, `levels` mip levels, zeroed (no coverage)
+/// until written with [`write_twin`] / [`write_twin_scaled`].
+pub fn create_twin_texture_levels(
+    device: &wgpu::Device,
+    label: &str,
+    size: [u32; 2],
+    levels: u32,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         texture_binding_view_dimension: None,
         label: Some(label),
@@ -225,13 +237,72 @@ pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -
             height: size[1],
             depth_or_array_layers: 1,
         },
-        mip_level_count: TWIN_LEVELS,
+        mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
+}
+
+/// An HD twin texture of `size` texels (level 0) with [`TWIN_LEVELS`] levels.
+pub fn create_twin_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> wgpu::Texture {
+    create_twin_texture_levels(device, label, size, TWIN_LEVELS)
+}
+
+/// Write `texels` (premultiplied RGBA, `size` texels) at `origin` of a twin's
+/// level 0, and generate mip levels `1..levels` by repeated 2x2 averaging.
+pub fn write_twin_levels(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    origin: [u32; 2],
+    size: [u32; 2],
+    levels: u32,
+    texels: &[u8],
+) {
+    let [width, height] = size;
+    if width == 0 || height == 0 || texels.len() != (width * height * 4) as usize {
+        return;
+    }
+    super::atlas_growth::write_texels(queue, texture, origin, size, 4, texels);
+    let mut cur_origin = origin;
+    let mut cur_size = size;
+    let mut cur_texels = texels.to_vec();
+    for mip in 1..levels {
+        let next_size = [cur_size[0] / 2, cur_size[1] / 2];
+        if next_size[0] == 0 || next_size[1] == 0 {
+            break;
+        }
+        let next_origin = [cur_origin[0] / 2, cur_origin[1] / 2];
+        let next_texels = half_level(&cur_texels, cur_size);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: next_origin[0],
+                    y: next_origin[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &next_texels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(next_size[0] * 4),
+                rows_per_image: Some(next_size[1]),
+            },
+            wgpu::Extent3d {
+                width: next_size[0],
+                height: next_size[1],
+                depth_or_array_layers: 1,
+            },
+        );
+        cur_origin = next_origin;
+        cur_size = next_size;
+        cur_texels = next_texels;
+    }
 }
 
 /// Write `texels` (premultiplied RGBA, `size` texels, both sides even) at
@@ -244,49 +315,7 @@ pub fn write_twin(
     size: [u32; 2],
     texels: &[u8],
 ) {
-    let [width, height] = size;
-    if width == 0 || height == 0 || texels.len() != (width * height * 4) as usize {
-        return;
-    }
-    super::atlas_growth::write_texels(queue, texture, origin, size, 4, texels);
-    write_level_one(queue, texture, origin, size, &half_level(texels, size));
-}
-
-/// Write `half` at level 1 under the level-0 rectangle `origin`, `size`.
-fn write_level_one(
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    origin: [u32; 2],
-    [width, height]: [u32; 2],
-    half: &[u8],
-) {
-    let [w, h] = [width / 2, height / 2];
-    if w == 0 || h == 0 {
-        return;
-    }
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 1,
-            origin: wgpu::Origin3d {
-                x: origin[0] / 2,
-                y: origin[1] / 2,
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
-        half,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+    write_twin_levels(queue, texture, origin, size, TWIN_LEVELS, texels);
 }
 
 /// The next level of premultiplied `texels` (`size` texels): each texel the
@@ -321,50 +350,45 @@ fn half_level(texels: &[u8], [width, height]: [u32; 2]) -> Vec<u8> {
 /// owner's ramp); otherwise its difference from the reference entry, halved
 /// around 128 (so the row's theater colours come through). A texel the art
 /// leaves uncovered holds no difference: the 1x colour.
-pub fn compose_shp_twin(
+/// The twin texels of an indexed SHP frame at an integer scale (`2` or `4`):
+/// `indices` (`size`, its 1x palette indices) and `art` (its pack picture,
+/// `scale * size`, RGB in the pack's `reference` palette, alpha for coverage).
+pub fn compose_shp_twin_scaled(
     indices: &[u8],
     [width, height]: [u32; 2],
     art: &[u8],
+    scale: u32,
     reference: &[u8],
 ) -> Vec<u8> {
-    let (w2, h2) = (2 * width as usize, 2 * height as usize);
-    let mut texels = vec![0u8; w2 * h2 * 4];
-    if indices.len() != width as usize * height as usize
-        || art.len() != w2 * h2 * 4
+    let s = scale as usize;
+    let (ws, hs) = (s * width as usize, s * height as usize);
+    let mut texels = vec![0u8; ws * hs * 4];
+    if scale == 0
+        || indices.len() != width as usize * height as usize
+        || art.len() != ws * hs * 4
         || reference.len() < 1024
     {
         return texels;
     }
-    for y in 0..h2 {
-        for x in 0..w2 {
-            let index = usize::from(indices[(y / 2) * width as usize + x / 2]);
-            if index == 0 {
-                continue;
-            }
-            let at = (y * w2 + x) * 4;
+    for y in 0..hs {
+        for x in 0..ws {
+            let index = usize::from(indices[(y / s) * width as usize + x / s]);
+            let at = (y * ws + x) * 4;
             let alpha = art[at + 3];
             if alpha == 0 {
                 continue;
             }
-            let base = &reference[index * 4..index * 4 + 3];
-            let covered = alpha >= 128;
             let hd = debug_tint([art[at], art[at + 1], art[at + 2]], SHP_DEBUG);
-            let stored = if (16..32).contains(&index) {
-                let ratio = if covered {
-                    let peak = f32::from(hd[0].max(hd[1]).max(hd[2]));
-                    let reference_peak = f32::from(base[0].max(base[1]).max(base[2]));
-                    (peak / reference_peak.max(5.1)).clamp(0.0, 2.5)
-                } else {
-                    1.0
-                };
-                [(ratio / 2.5 * 255.0).round() as u8; 3]
-            } else if covered {
-                std::array::from_fn(|c| {
-                    let difference = i32::from(hd[c]) - i32::from(base[c]);
-                    (128 + difference.div_euclid(2) + difference.rem_euclid(2)).clamp(0, 255) as u8
-                })
+            let stored = if index == 0 || !(16..32).contains(&index) {
+                // Direct RGB for outer edges and non-house pixels so 4K remastered
+                // art is never clamped or darkened by legacy 1x palette shadows.
+                hd
             } else {
-                [128; 3]
+                let base = &reference[index * 4..index * 4 + 3];
+                let peak = f32::from(hd[0].max(hd[1]).max(hd[2]));
+                let reference_peak = f32::from(base[0].max(base[1]).max(base[2]));
+                let ratio = (peak / reference_peak.max(5.1)).clamp(0.0, 2.5);
+                [(ratio / 2.5 * 255.0).round() as u8; 3]
             };
             for c in 0..3 {
                 texels[at + c] = ((u32::from(stored[c]) * u32::from(alpha) + 127) / 255) as u8;
@@ -373,6 +397,15 @@ pub fn compose_shp_twin(
         }
     }
     texels
+}
+
+pub fn compose_shp_twin(
+    indices: &[u8],
+    size: [u32; 2],
+    art: &[u8],
+    reference: &[u8],
+) -> Vec<u8> {
+    compose_shp_twin_scaled(indices, size, art, 2, reference)
 }
 
 /// The twin texels of an RGBA picture: `native` (`size`, encoded RGBA whose
@@ -444,6 +477,8 @@ impl TwinSwap {
 /// the atlas's `pages` binds (`BatchRenderer::create_shp_hd_binding`).
 struct ShpHdPage {
     atlas_page: usize,
+    scale: u32,
+    side: u32,
     indices: wgpu::TextureView,
     twin: wgpu::TextureView,
 }
@@ -463,11 +498,15 @@ pub struct ShpHd {
     dir: PathBuf,
     dump: Option<PathBuf>,
     reference: Vec<u8>,
-    /// 1x pixels per side of an HD page.
+    /// 1x pixels per side of a 2x HD page.
     side: u32,
+    /// 1x pixels per side of a 4x HD page.
+    side_4x: u32,
     pages: Vec<ShpHdPage>,
-    /// Shelf cursor on the last page: x, y, row height.
+    /// Shelf cursor on the last 2x page: x, y, row height.
     shelf: [u32; 3],
+    /// Shelf cursor on the last 4x page: x, y, row height.
+    shelf_4x: [u32; 3],
     /// Frame hash → its HD page (index into `pages`) and 1x origin there,
     /// or None when the pack has no art for it or no page has room.
     frames: HashMap<u64, Option<(usize, [u32; 2])>>,
@@ -498,8 +537,10 @@ impl ShpHd {
             dump: std::env::var("VERA20K_HD_DUMP").ok().map(PathBuf::from),
             reference,
             side: SHP_PAGE.min(device.limits().max_texture_dimension_2d / 2),
+            side_4x: SHP_4X_PAGE.min(device.limits().max_texture_dimension_2d / 4),
             pages: Vec::new(),
             shelf: [0, 0, 0],
+            shelf_4x: [0, 0, 0],
             frames: HashMap::new(),
             entries: HashMap::new(),
             checked: HashSet::new(),
@@ -594,6 +635,13 @@ impl ShpHd {
         );
         let at_once = read_at_once();
         let keys = if at_once { usize::MAX } else { KEYS_PER_FRAME };
+        // Decode a small budget of newly-demanded animation frames synchronously
+        // so first-time building animations (e.g. ConYard crane, Tesla arcs)
+        // never flicker back to 1x while waiting on background reader threads.
+        let sync_start = std::time::Instant::now();
+        let mut sync_decoded = 0usize;
+        const SYNC_FRAME_BUDGET: usize = 1;
+        const SYNC_TIME_BUDGET_MS: u128 = 2;
         for key in demand.into_iter().take(keys) {
             if self.checked.contains(&key) {
                 continue;
@@ -620,17 +668,29 @@ impl ShpHd {
                     self.frames.insert(hash, None);
                 } else {
                     let path = self.dir.join(format!("{hash:016x}.png"));
-                    let art_size = size.map(|side| side * 2);
-                    if at_once {
-                        let art = super::hd_loader::read_picture(&path, art_size);
+                    // On the initial startup frames of a match (when fewer than 80
+                    // SHP frames are cached), allow a larger synchronous decode burst
+                    // so starting buildings, infantry, and sidebar icons appear in 4K
+                    // on Frame 1 with zero 1x->HD flash.
+                    let (frame_budget, time_budget_ms) = if self.frames.len() < 80 {
+                        (64usize, 250u128)
+                    } else {
+                        (SYNC_FRAME_BUDGET, SYNC_TIME_BUDGET_MS)
+                    };
+                    let do_sync = at_once
+                        || (sync_decoded < frame_budget
+                            && sync_start.elapsed().as_millis() < time_budget_ms);
+                    if do_sync {
+                        let art = super::hd_loader::read_picture_any_scale(&path, size, SHP_SCALES);
                         self.waiting.insert(hash, (size, indices));
                         self.finish(device, queue, batch, pages, palette_rows, hash, art);
+                        sync_decoded += 1;
                     } else {
                         let loader = self
                             .loader
                             .get_or_insert_with(|| HdLoader::new("HD art reader"));
                         if loader.in_flight() < MAX_IN_FLIGHT {
-                            loader.request(hash, path, art_size);
+                            loader.request_scaled(hash, path, size, SHP_SCALES);
                             self.waiting.insert(hash, (size, indices));
                         }
                         continue;
@@ -641,7 +701,7 @@ impl ShpHd {
                 && let Some(hd) = self.pages.get(page)
                 && let Ok(page_byte) = u8::try_from(hd.atlas_page)
             {
-                let side = self.side as f32;
+                let side = hd.side as f32;
                 self.entries.insert(
                     key.clone(),
                     ShpSpriteEntry {
@@ -653,7 +713,63 @@ impl ShpHd {
                     },
                 );
             }
-            self.checked.insert(key);
+            self.checked.insert(key.clone());
+            // Prefetch upcoming animation frames of this same SHP into the
+            // background reader so sequential building animations (e.g.
+            // NAPOWR_A, NACNST_B) never flash 1x on their first playthrough.
+            if !at_once && !self.full {
+                let mut next = key;
+                for offset in 1..=24u16 {
+                    let Some(next_frame) = next.frame.checked_add(1) else {
+                        break;
+                    };
+                    next.frame = next_frame;
+                    if self.checked.contains(&next) {
+                        continue;
+                    }
+                    let Some((next_entry, next_indices)) = lookup(&next) else {
+                        break;
+                    };
+                    let nsize = next_entry.pixel_size.map(|side| side as u32);
+                    if !super::sprite_atlas::source_palette_indexed(next_entry.source_palette)
+                        || nsize.contains(&0)
+                        || next_indices.len() != (nsize[0] * nsize[1]) as usize
+                        || nsize[0] >= self.side
+                        || nsize[1] >= self.side
+                    {
+                        continue;
+                    }
+                    let nhash = frame_hash(nsize[0], nsize[1], &next_indices);
+                    if !self.frames.contains_key(&nhash) && !self.waiting.contains_key(&nhash) {
+                        let loader = self
+                            .loader
+                            .get_or_insert_with(|| HdLoader::new("HD art reader"));
+                        if loader.in_flight() >= MAX_IN_FLIGHT {
+                            break;
+                        }
+                        let npath = self.dir.join(format!("{nhash:016x}.png"));
+                        loader.request_scaled(nhash, npath, nsize, SHP_SCALES);
+                        self.waiting.insert(nhash, (nsize, next_indices));
+                    } else if let Some(Some((page, origin))) = self.frames.get(&nhash).copied()
+                        && let Some(hd) = self.pages.get(page)
+                        && let Ok(page_byte) = u8::try_from(hd.atlas_page)
+                    {
+                        let side = hd.side as f32;
+                        self.entries.insert(
+                            next.clone(),
+                            ShpSpriteEntry {
+                                custom_palette: false,
+                                uv_origin: origin.map(|v| v as f32 / side),
+                                uv_size: nsize.map(|v| v as f32 / side),
+                                page: page_byte,
+                                ..next_entry
+                            },
+                        );
+                        self.checked.insert(next.clone());
+                    }
+                    let _ = offset;
+                }
+            }
         }
     }
 
@@ -686,7 +802,22 @@ impl ShpHd {
             self.frames.insert(hash, None);
             return 0;
         };
-        let place = self.place(device, batch, pages, palette_rows, width, height);
+        let scale = SHP_SCALES
+            .iter()
+            .copied()
+            .find(|&s| {
+                art.len()
+                    == (width as usize)
+                        .saturating_mul(s as usize)
+                        .saturating_mul(height as usize)
+                        .saturating_mul(s as usize)
+                        .saturating_mul(4)
+            });
+        let Some(scale) = scale else {
+            self.frames.insert(hash, None);
+            return 0;
+        };
+        let place = self.place(device, batch, pages, palette_rows, width, height, scale);
         if let Some((page, origin)) = place {
             let hd = &self.pages[page];
             super::atlas_growth::write_texels(
@@ -697,12 +828,14 @@ impl ShpHd {
                 1,
                 &indices,
             );
-            let texels = compose_shp_twin(&indices, [width, height], &art, &self.reference);
-            write_twin(
+            let texels = compose_shp_twin_scaled(&indices, [width, height], &art, scale, &self.reference);
+            let levels = if scale >= 4 { 3 } else { TWIN_LEVELS };
+            write_twin_levels(
                 queue,
                 hd.twin.texture(),
-                origin.map(|v| v * 2),
-                [width * 2, height * 2],
+                origin.map(|v| v * scale),
+                [width * scale, height * scale],
+                levels,
                 &texels,
             );
         }
@@ -710,8 +843,9 @@ impl ShpHd {
         art.len()
     }
 
-    /// Shelf placement, one 1x pixel apart, on the last HD page or a new
-    /// one: None when no page is left.
+    /// Shelf placement, one 1x pixel apart, on the last HD page matching `scale`
+    /// or a new one: None when no page is left.
+    #[allow(clippy::too_many_arguments)]
     fn place(
         &mut self,
         device: &wgpu::Device,
@@ -720,19 +854,31 @@ impl ShpHd {
         palette_rows: &wgpu::TextureView,
         width: u32,
         height: u32,
+        scale: u32,
     ) -> Option<(usize, [u32; 2])> {
-        if !self.pages.is_empty() && !self.full {
-            let [x, y, row] = &mut self.shelf;
-            if *x + width > self.side {
+        let side = if scale >= 4 { self.side_4x } else { self.side };
+        if width > side || height > side {
+            return None;
+        }
+        let shelf = if scale >= 4 {
+            &mut self.shelf_4x
+        } else {
+            &mut self.shelf
+        };
+        if let Some(page_idx) = self.pages.iter().rposition(|p| p.scale == scale)
+            && !self.full
+        {
+            let [x, y, row] = shelf;
+            if *x + width > side {
                 *y += *row + 1;
                 *x = 0;
                 *row = 0;
             }
-            if *y + height <= self.side {
+            if *y + height <= side {
                 let origin = [*x, *y];
                 *x += width + 1;
                 *row = (*row).max(height);
-                return Some((self.pages.len() - 1, origin));
+                return Some((page_idx, origin));
             }
         }
         if self.full {
@@ -743,13 +889,14 @@ impl ShpHd {
             self.full = true;
             return None;
         }
+        let levels = if scale >= 4 { 3 } else { TWIN_LEVELS };
         let indices = device
             .create_texture(&wgpu::TextureDescriptor {
                 texture_binding_view_dimension: None,
                 label: Some("HD art 1x indices"),
                 size: wgpu::Extent3d {
-                    width: self.side,
-                    height: self.side,
+                    width: side,
+                    height: side,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -760,29 +907,32 @@ impl ShpHd {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let twin = create_twin_texture(device, "HD art twin", [self.side * 2; 2])
+        let twin = create_twin_texture_levels(device, "HD art twin", [side * scale; 2], levels)
             .create_view(&Default::default());
         let atlas_page = pages.len();
         pages.push(BatchTexture {
             bind_group: batch.create_shp_hd_binding(device, palette_rows, &indices, &twin),
             view: indices.clone(),
             source_indices: indices.clone(),
-            width: self.side,
-            height: self.side,
+            width: side,
+            height: side,
             own_cover: false,
         });
         log::info!(
-            "HD art page {} (sprite atlas page {atlas_page}, {}x{})",
+            "HD art {}x page {} (sprite atlas page {atlas_page}, {}x{})",
+            scale,
             self.pages.len(),
-            self.side,
-            self.side
+            side,
+            side
         );
         self.pages.push(ShpHdPage {
             atlas_page,
+            scale,
+            side,
             indices,
             twin,
         });
-        self.shelf = [width + 1, 0, height];
+        *shelf = [width + 1, 0, height];
         Some((self.pages.len() - 1, [0, 0]))
     }
 }
@@ -810,18 +960,26 @@ mod tests {
         let twin = compose_shp_twin(&[5, 20], [2, 1], &art, &reference);
         assert_eq!(&twin[..4], &[128, 128, 128, 255]);
         assert_eq!(&twin[2 * 4..3 * 4], &[51, 51, 51, 255]);
+        // Outside the 1x silhouette (index == 0), opaque HD art stores its
+        // direct RGB instead of being clipped; transparent HD art stays clear.
         assert_eq!(
             &compose_shp_twin(&[0, 5], [2, 1], &art, &reference)[..4],
+            &[40, 80, 120, 255]
+        );
+        let mut clear_art = art.clone();
+        clear_art[0..4].copy_from_slice(&[40, 80, 120, 0]);
+        assert_eq!(
+            &compose_shp_twin(&[0, 5], [2, 1], &clear_art, &reference)[..4],
             &[0; 4]
         );
         // 2x subpixel alpha inside an opaque 1x cell is preserved premultiplied,
-        // allowing `shp_hd_color` (`twin.a < 0.5`) to cut crisp 2x silhouettes.
+        // including HD colour on semi-transparent anti-aliased fringe texels.
         let mut sub_art = art.clone();
         sub_art[0..4].copy_from_slice(&[40, 80, 120, 0]);
-        sub_art[4..8].copy_from_slice(&[40, 80, 120, 64]);
+        sub_art[4..8].copy_from_slice(&[80, 120, 160, 64]);
         let sub_twin = compose_shp_twin(&[5, 20], [2, 1], &sub_art, &reference);
         assert_eq!(&sub_twin[0..4], &[0, 0, 0, 0]);
-        assert_eq!(&sub_twin[4..8], &[32, 32, 32, 64]);
+        assert_eq!(&sub_twin[4..8], &[37, 37, 37, 64]);
         assert_eq!(
             half_level(&twin, [4, 2]),
             vec![128, 128, 128, 255, 51, 51, 51, 255]

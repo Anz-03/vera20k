@@ -1129,7 +1129,8 @@ impl SidebarModel {
             .player_building_factories(owner, category)
             .next()
             .is_some();
-        if let Some(held) = self.ready_buildings[slot]
+        if !sim.entities().is_detached()
+            && let Some(held) = self.ready_buildings[slot]
             && let Some((entity, status)) = sim.entities().get_with_status(held)
             && (!per_factory || status.in_limbo())
         {
@@ -1145,9 +1146,13 @@ impl SidebarModel {
         {
             if let Some(obj) = factory.view().complete_object()
                 && let Some(held) = obj.entity_id
-                && let Some(entity) = sim.entities().get(held)
             {
-                return Some((entity.type_ref(), held));
+                if sim.entities().is_detached() {
+                    return Some((obj.type_id, held));
+                }
+                if let Some(entity) = sim.entities().get(held) {
+                    return Some((entity.type_ref(), held));
+                }
             }
         }
         None
@@ -1284,14 +1289,17 @@ impl SidebarModel {
                     .as_ref()
                     .and_then(|factory| factory.complete_object())
                     .is_some_and(|object| {
-                        let building = |id| {
-                            sim.entities().get(id).is_some_and(|o| {
-                                o.category() == crate::map::entities::EntityCategory::Structure
-                            })
-                        };
+                        // Use the cameo's production category instead of reading
+                        // `sim.entities()`, which panics on the detached
+                        // presentation copy of the world.
+                        let is_building = matches!(
+                            type_id.category,
+                            crate::rules::object_type::ObjectCategory::Building
+                        );
                         !rules.ares_form()
                             || object.entity_id.is_none_or(|id| {
-                                !building(id)
+                                !is_building
+                                    || sim.entities().is_detached()
                                     || sim.object_find_factory(rules, id, true, true).is_some()
                             })
                     });
